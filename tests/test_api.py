@@ -380,6 +380,65 @@ class TestBulkUnban:
         assert "success" in results[0]
 
 
+class TestBulkUnbanParallel:
+    class _Entry:
+        def __init__(self, ip, jail="sshd"):
+            self.ip, self.jail = ip, jail
+
+    class _Poller:
+        def build_cmd(self, *args):
+            return ["sleep-stub", *args]
+
+    def _entries(self, n):
+        return [self._Entry(f"10.0.0.{i}") for i in range(n)]
+
+    def test_runs_in_parallel_and_keeps_order(self, monkeypatch):
+        import subprocess, time
+        from banhammer import api
+
+        def fake_run(cmd, **kw):
+            time.sleep(0.2)
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        monkeypatch.setattr(api.subprocess, "run", fake_run)
+        t0 = time.monotonic()
+        results = api._do_bulk_unban(self._entries(8), self._Poller())
+        elapsed = time.monotonic() - t0
+        assert [r["ip"] for r in results] == [f"10.0.0.{i}" for i in range(8)]
+        assert all(r["success"] for r in results)
+        assert elapsed < 1.0  # 8 x 0.2 s serial would be 1.6 s
+
+    def test_deadline_returns_partial_result(self, monkeypatch):
+        import subprocess, time
+        from banhammer import api
+
+        def slow_run(cmd, **kw):
+            time.sleep(0.3)
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        monkeypatch.setattr(api.subprocess, "run", slow_run)
+        results = api._do_bulk_unban(self._entries(12), self._Poller(), deadline=0.5)
+        assert len(results) == 12
+        done = [r for r in results if r["success"]]
+        skipped = [r for r in results if r.get("error") == "not processed"]
+        assert done and skipped
+        assert len(done) + len(skipped) == 12
+
+    def test_command_timeout_is_bounded_by_deadline(self, monkeypatch):
+        import subprocess
+        from banhammer import api
+
+        seen = []
+
+        def spy(cmd, **kw):
+            seen.append(kw["timeout"])
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        monkeypatch.setattr(api.subprocess, "run", spy)
+        api._do_bulk_unban(self._entries(1), self._Poller(), deadline=3.0)
+        assert 1.0 <= seen[0] <= 3.0
+
+
 class TestIntegration:
     """End-to-end test exercising all new endpoints together."""
 

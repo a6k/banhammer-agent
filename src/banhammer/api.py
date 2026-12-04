@@ -6,6 +6,7 @@ import re
 import subprocess
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Annotated
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
@@ -149,29 +150,37 @@ class RateLimiter:
             return True
 
 
-def _do_bulk_unban(entries, poller_ref):
-    results = []
-    for entry in entries:
+BULK_UNBAN_WORKERS = 4
+BULK_UNBAN_DEADLINE = 15.0  # seconds; stays below the app's 20 s request timeout
+
+
+def _do_bulk_unban(entries, poller_ref, deadline: float = BULK_UNBAN_DEADLINE):
+    """Unban entries in parallel. Entries not started before the deadline come back as
+    "not processed", so the caller always gets a result per entry instead of a timeout."""
+    stop_at = time.monotonic() + deadline
+
+    def one(entry):
+        base = {"ip": entry.ip, "jail": entry.jail}
         if poller_ref is None:
-            results.append({"ip": entry.ip, "jail": entry.jail,
-                            "success": False, "error": "poller not available"})
-            continue
+            return {**base, "success": False, "error": "poller not available"}
+        remaining = stop_at - time.monotonic()
+        if remaining <= 0:
+            return {**base, "success": False, "error": "not processed"}
         try:
             result = subprocess.run(
                 poller_ref.build_cmd("set", entry.jail, "unbanip", entry.ip),
-                capture_output=True, text=True, timeout=10,
+                capture_output=True, text=True, timeout=max(1.0, min(10.0, remaining)),
             )
             if result.returncode != 0:
                 logger.warning("Bulk unban failed for %s in %s (rc=%d)", entry.ip, entry.jail, result.returncode)
-                results.append({"ip": entry.ip, "jail": entry.jail,
-                                "success": False, "error": "unban failed"})
-            else:
-                results.append({"ip": entry.ip, "jail": entry.jail, "success": True})
+                return {**base, "success": False, "error": "unban failed"}
+            return {**base, "success": True}
         except Exception as e:
             logger.warning("Bulk unban error for %s in %s: %s", entry.ip, entry.jail, type(e).__name__)
-            results.append({"ip": entry.ip, "jail": entry.jail,
-                            "success": False, "error": "command error"})
-    return results
+            return {**base, "success": False, "error": "command error"}
+
+    with ThreadPoolExecutor(max_workers=BULK_UNBAN_WORKERS) as pool:
+        return list(pool.map(one, entries))
 
 
 def resolve_server_location(geo_service) -> "dict | None":
