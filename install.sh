@@ -151,6 +151,8 @@ import glob, os, re, shutil, sys, time
 
 domain, explicit = sys.argv[1], sys.argv[2]
 INCLUDE = "include snippets/banhammer.conf;"
+# Recognise the include however it was written: extra blanks, tabs, or the full path.
+INCLUDED = re.compile(r"include\s+(?:/etc/nginx/)?snippets/banhammer\.conf\s*;")
 
 
 def server_blocks(text):
@@ -212,7 +214,7 @@ for path in files:
         if not matches(block):
             continue
         found = True
-        if INCLUDE not in strip_comments(block):
+        if not INCLUDED.search(strip_comments(block)):
             todo.append(start)
     if not todo:
         if found:
@@ -519,7 +521,9 @@ PYEOF
   fi
 
   local PUBLIC=""
-  if [ -n "$DOMAIN" ] && [ "$WANT_NGINX" -eq 1 ] && [ -z "$NGINX_NOTE" ]; then
+  # With --domain the public URL is checked even without --nginx: an update on a server that
+  # is already wired up to nginx should prove that it still works end to end.
+  if [ -n "$DOMAIN" ] && [ -z "$NGINX_NOTE" ]; then
     if curl -fsS --max-time 10 "https://${DOMAIN}${PREFIX}/api/v1/health" 2>/dev/null | grep -q '"ok"'; then
       PUBLIC=ok
     else
