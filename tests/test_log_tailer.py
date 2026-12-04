@@ -114,3 +114,149 @@ def test_timestamp_is_server_local_time_converted_to_utc(monkeypatch):
         monkeypatch.undo()
         time.tzset()
     assert event["timestamp"].isoformat() == "2026-03-15T05:09:12+00:00"
+
+
+# --- Weiterlesen nach Pause, Neustart und Rotation (0.4.3) ---
+
+import os
+
+
+def _ips(events):
+    return [e["ip"] for e in events]
+
+
+def _append(path, *ips):
+    with open(path, "a") as f:
+        for ip in ips:
+            f.write(LINE.format(ip=ip))
+
+
+def test_state_has_path_inode_position_and_fingerprint(tmp_path):
+    log = tmp_path / "fail2ban.log"
+    log.write_text("")
+    tailer = LogTailer(str(log))
+    _append(log, "1.1.1.1")
+    list(tailer.poll())
+    state = tailer.state()
+    assert state["log_path"] == str(log)
+    assert state["inode"] == os.stat(log).st_ino
+    assert state["position"] == os.path.getsize(log)
+    assert state["fingerprint"]
+
+
+def test_restart_continues_where_the_tailer_stopped(tmp_path):
+    log = tmp_path / "fail2ban.log"
+    log.write_text("")
+    first = LogTailer(str(log))
+    _append(log, "1.1.1.1")
+    assert _ips(first.poll()) == ["1.1.1.1"]
+    state = first.state()
+    _append(log, "2.2.2.2", "3.3.3.3")  # written while the agent was not running
+    second = LogTailer(str(log), state=state)
+    assert _ips(second.poll()) == ["2.2.2.2", "3.3.3.3"]
+    assert list(second.poll()) == []
+
+
+def test_without_state_the_tailer_starts_at_the_end(tmp_path):
+    log = tmp_path / "fail2ban.log"
+    log.write_text(LINE.format(ip="1.1.1.1"))
+    tailer = LogTailer(str(log))
+    assert list(tailer.poll()) == []
+
+
+def test_state_of_another_log_path_is_ignored(tmp_path):
+    log = tmp_path / "fail2ban.log"
+    log.write_text(LINE.format(ip="1.1.1.1"))
+    state = {"log_path": "/var/log/elsewhere.log", "inode": 1, "position": 0, "fingerprint": None}
+    assert list(LogTailer(str(log), state=state).poll()) == []
+
+
+def test_restart_after_rotation_reads_the_end_of_the_old_file_first(tmp_path):
+    log = tmp_path / "fail2ban.log"
+    log.write_text("")
+    first = LogTailer(str(log))
+    _append(log, "1.1.1.1")
+    list(first.poll())
+    state = first.state()
+    _append(log, "2.2.2.2")                       # written to the old file during the pause
+    os.rename(log, tmp_path / "fail2ban.log.1")  # logrotate
+    _append(log, "3.3.3.3", "4.4.4.4")            # and the new file
+    second = LogTailer(str(log), state=state)
+    assert _ips(second.poll()) == ["2.2.2.2", "3.3.3.3", "4.4.4.4"]
+    assert list(second.poll()) == []
+
+
+def test_rotation_while_running_does_not_lose_the_end_of_the_old_file(tmp_path):
+    log = tmp_path / "fail2ban.log"
+    log.write_text("")
+    tailer = LogTailer(str(log))
+    _append(log, "1.1.1.1")
+    list(tailer.poll())
+    _append(log, "2.2.2.2")                       # after the last poll, before the rotation
+    os.rename(log, tmp_path / "fail2ban.log.1")
+    _append(log, "3.3.3.3")
+    assert _ips(tailer.poll()) == ["2.2.2.2", "3.3.3.3"]
+
+
+def test_rotation_with_date_suffix_is_found_too(tmp_path):
+    log = tmp_path / "fail2ban.log"
+    log.write_text("")
+    tailer = LogTailer(str(log))
+    _append(log, "1.1.1.1")
+    list(tailer.poll())
+    _append(log, "2.2.2.2")
+    os.rename(log, tmp_path / "fail2ban.log-20261204")
+    _append(log, "3.3.3.3")
+    assert _ips(tailer.poll()) == ["2.2.2.2", "3.3.3.3"]
+
+
+def test_restart_when_the_old_file_is_gone_reads_the_new_file_from_the_top(tmp_path):
+    log = tmp_path / "fail2ban.log"
+    log.write_text("")
+    first = LogTailer(str(log))
+    _append(log, "1.1.1.1")
+    list(first.poll())
+    state = first.state()
+    os.remove(log)                                # rotated away and deleted or compressed
+    _append(log, "2.2.2.2")
+    assert _ips(LogTailer(str(log), state=state).poll()) == ["2.2.2.2"]
+
+
+def test_restart_after_truncation_reads_from_the_top(tmp_path):
+    log = tmp_path / "fail2ban.log"
+    log.write_text("")
+    first = LogTailer(str(log))
+    _append(log, "1.1.1.1", "2.2.2.2")
+    list(first.poll())
+    state = first.state()
+    log.write_text("")                            # copytruncate
+    _append(log, "3.3.3.3")
+    assert _ips(LogTailer(str(log), state=state).poll()) == ["3.3.3.3"]
+
+
+def test_restart_does_not_take_a_half_written_line(tmp_path):
+    log = tmp_path / "fail2ban.log"
+    log.write_text("")
+    first = LogTailer(str(log))
+    _append(log, "1.1.1.1")
+    list(first.poll())
+    state = first.state()
+    full = LINE.format(ip="1.2.3.45")
+    with open(log, "a") as f:
+        f.write(full[:-3])
+    second = LogTailer(str(log), state=state)
+    assert list(second.poll()) == []
+    with open(log, "a") as f:
+        f.write(full[-3:])
+    assert _ips(second.poll()) == ["1.2.3.45"]
+
+
+def test_compressed_neighbour_is_not_mistaken_for_the_rotated_file(tmp_path):
+    log = tmp_path / "fail2ban.log"
+    log.write_text("")
+    tailer = LogTailer(str(log))
+    _append(log, "1.1.1.1")
+    list(tailer.poll())
+    os.rename(log, tmp_path / "fail2ban.log.1.gz")  # a name that is never read as text
+    _append(log, "2.2.2.2")
+    assert _ips(tailer.poll()) == ["2.2.2.2"]

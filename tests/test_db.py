@@ -256,3 +256,26 @@ def test_whitelist_contains(db):
     db.whitelist_add("1.2.3.4")
     assert db.whitelist_contains("1.2.3.4") is True
     assert db.whitelist_contains("9.9.9.9") is False
+
+
+# --- Stand des Log-Tailers (0.4.3) ---
+
+def test_tailer_state_is_none_at_first(tmp_path):
+    from banhammer.db import EventDB
+    assert EventDB(str(tmp_path / "x.db")).get_tailer_state() is None
+
+
+def test_tailer_state_round_trip_and_overwrite(tmp_path):
+    from banhammer.db import EventDB
+    db = EventDB(str(tmp_path / "x.db"))
+    db.set_tailer_state({"log_path": "/var/log/fail2ban.log", "inode": 42, "position": 1000, "fingerprint": b"abc\x00def"})
+    assert db.get_tailer_state() == {"log_path": "/var/log/fail2ban.log", "inode": 42, "position": 1000, "fingerprint": b"abc\x00def"}
+    db.set_tailer_state({"log_path": "/var/log/fail2ban.log", "inode": 43, "position": 5, "fingerprint": None})
+    assert db.get_tailer_state()["inode"] == 43
+    assert db.get_tailer_state()["fingerprint"] is None
+
+
+def test_tailer_state_survives_reopening_the_database(tmp_path):
+    from banhammer.db import EventDB
+    EventDB(str(tmp_path / "x.db")).set_tailer_state({"log_path": "/l", "inode": 1, "position": 9, "fingerprint": b"z"})
+    assert EventDB(str(tmp_path / "x.db")).get_tailer_state()["position"] == 9

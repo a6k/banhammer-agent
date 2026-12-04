@@ -61,12 +61,16 @@ def setup_logging() -> None:
         logging.getLogger(name).addFilter(_RedactSecrets())
 
 
+MAX_EVENTS_PER_CYCLE = 500
+LIVE_EVENT_MAX_AGE = 120  # seconds
+
+
 class Agent:
     def __init__(self, config: dict):
         self.config = config
         self.running = False
         self.db = EventDB(config["storage"]["db_path"])
-        self.tailer = LogTailer(config["fail2ban"]["log_path"])
+        self.tailer = LogTailer(config["fail2ban"]["log_path"], state=self.db.get_tailer_state())
         self.poller = Poller(
             config["fail2ban"]["client_path"],
             use_sudo=config["fail2ban"].get("use_sudo", False),
@@ -79,6 +83,7 @@ class Agent:
         self.server_id = config["agent"]["server_id"]
         self._last_poll = 0.0
         self._last_whitelist_sync = 0.0
+        self._saved_tailer_state = None
         self.ws_manager = WebSocketManager()
         self._loop = None
 
@@ -88,7 +93,15 @@ class Agent:
         poll_interval = self.config["agent"]["poll_interval"]
 
         # Tail log for new ban/unban events
-        for event in self.tailer.poll():
+        events = self.tailer.poll()
+        handled = 0
+        for event in events:
+            # After a long pause the log holds many events at once. A cycle takes at most
+            # MAX_EVENTS_PER_CYCLE of them (a lookup for each new IP takes time); the rest
+            # follows in the next cycles, because the tailer's position moves line by line.
+            handled += 1
+            if handled > MAX_EVENTS_PER_CYCLE:
+                break
             # Skip events for whitelisted IPs
             if self.db.whitelist_contains(event["ip"]):
                 continue
@@ -108,8 +121,10 @@ class Agent:
                 timestamp=event["timestamp"].isoformat(),
                 **geo_kwargs,
             )
-            # Broadcast new event via WebSocket
-            if self._loop:
+            # Broadcast new event via WebSocket. Not what was caught up from before a
+            # pause: the app would show it as if it had just happened.
+            age = (datetime.now(timezone.utc) - event["timestamp"]).total_seconds()
+            if self._loop and age < LIVE_EVENT_MAX_AGE:
                 event_data = {
                     "type": event["type"],
                     "jail": event["jail"],
@@ -121,6 +136,8 @@ class Agent:
                 asyncio.run_coroutine_threadsafe(
                     self.ws_manager.broadcast("ban_event", event_data), self._loop
                 )
+        events.close()
+        self._save_tailer_state()
 
         # Poll fail2ban-client periodically. The time is taken before the attempt: when
         # fail2ban-client fails, the next try comes after poll_interval, not after one
@@ -153,6 +170,17 @@ class Agent:
         if now - self._last_whitelist_sync >= sync_interval:
             self._last_whitelist_sync = now
             self._sync_whitelist()
+
+    def _save_tailer_state(self):
+        """Remember where the tailer is, so a restart continues there instead of at the end."""
+        state = self.tailer.state()
+        if state == self._saved_tailer_state:
+            return
+        try:
+            self.db.set_tailer_state(state)
+            self._saved_tailer_state = state
+        except Exception:
+            logger.warning("Could not save the log position", exc_info=True)
 
     def _sync_whitelist(self):
         try:

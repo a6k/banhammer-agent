@@ -4,6 +4,7 @@ import secrets
 import textwrap
 import threading
 import time
+from datetime import datetime
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -305,3 +306,94 @@ def test_failing_whitelist_sync_does_not_stop_the_cycle(mock_poller_cls, tmp_pat
     agent.db.whitelist_add("203.0.113.9")
     agent._monitor_once()  # must not raise
     assert mock_poller_cls.return_value.apply_whitelist.call_count == 1
+
+
+# --- Ereignisse gehen bei Neustart und Pause nicht verloren (0.4.3) ---
+
+_BAN = "2026-03-15 06:09:12,345 fail2ban.actions        [1]: NOTICE  [sshd] Ban {ip}\n"
+
+
+@patch("banhammer.cli.Poller")
+def test_events_written_while_the_agent_was_stopped_are_stored_after_restart(mock_poller_cls, tmp_path):
+    log = tmp_path / "fail2ban.log"
+    log.write_text("")
+    mock_poller_cls.return_value.poll.return_value = {}
+    config = _make_config(tmp_path)
+
+    first = Agent(config)
+    with open(log, "a") as f:
+        f.write(_BAN.format(ip="1.1.1.1"))
+    first._monitor_once()
+    assert first.db.count_events() == 1
+
+    with open(log, "a") as f:  # the agent is down: restart, update
+        f.write(_BAN.format(ip="2.2.2.2").replace("06:09:12", "06:10:12") +
+                _BAN.format(ip="3.3.3.3").replace("06:09:12", "06:11:12"))
+    second = Agent(config)
+    second._monitor_once()
+    assert sorted(e["ip"] for e in second.db.get_events(limit=10, offset=0)) == ["1.1.1.1", "2.2.2.2", "3.3.3.3"]
+
+
+@patch("banhammer.cli.Poller")
+def test_a_cycle_takes_at_most_max_events_and_the_rest_follows(mock_poller_cls, tmp_path):
+    import banhammer.cli as cli
+    log = tmp_path / "fail2ban.log"
+    log.write_text("")
+    mock_poller_cls.return_value.poll.return_value = {}
+    agent = Agent(_make_config(tmp_path))
+    with open(log, "a") as f:
+        for i in range(1, 8):
+            f.write(f"2026-03-15 06:09:{i:02d},000 fail2ban.actions        [1]: NOTICE  [sshd] Ban 10.0.0.{i}\n")
+    with patch.object(cli, "MAX_EVENTS_PER_CYCLE", 3):
+        agent._monitor_once()
+        assert agent.db.count_events() == 3
+        agent._monitor_once()
+        assert agent.db.count_events() == 6
+        agent._monitor_once()
+        assert agent.db.count_events() == 7
+
+
+@patch("banhammer.cli.Poller")
+def test_the_log_position_is_saved_after_a_cycle(mock_poller_cls, tmp_path):
+    log = tmp_path / "fail2ban.log"
+    log.write_text("")
+    mock_poller_cls.return_value.poll.return_value = {}
+    agent = Agent(_make_config(tmp_path))
+    with open(log, "a") as f:
+        f.write(_BAN.format(ip="1.1.1.1"))
+    agent._monitor_once()
+    saved = agent.db.get_tailer_state()
+    assert saved["position"] == log.stat().st_size
+    assert saved["log_path"] == str(log)
+
+
+@patch("banhammer.cli.Poller")
+def test_caught_up_events_are_not_broadcast_as_live(mock_poller_cls, tmp_path):
+    log = tmp_path / "fail2ban.log"
+    log.write_text("")
+    mock_poller_cls.return_value.poll.return_value = {}
+    agent = Agent(_make_config(tmp_path))
+    agent._loop = MagicMock()
+    agent._last_poll = time.time()  # no status broadcast in this cycle
+    with patch("banhammer.cli.asyncio.run_coroutine_threadsafe") as send:
+        with open(log, "a") as f:
+            f.write(_BAN.format(ip="1.1.1.1"))  # 2026-03-15, long ago
+        agent._monitor_once()
+    send.assert_not_called()
+    assert agent.db.count_events() == 1
+
+
+@patch("banhammer.cli.Poller")
+def test_a_fresh_event_is_still_broadcast_live(mock_poller_cls, tmp_path):
+    log = tmp_path / "fail2ban.log"
+    log.write_text("")
+    mock_poller_cls.return_value.poll.return_value = {}
+    agent = Agent(_make_config(tmp_path))
+    agent._loop = MagicMock()
+    agent._last_poll = time.time()
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    with patch("banhammer.cli.asyncio.run_coroutine_threadsafe") as send:
+        with open(log, "a") as f:
+            f.write(f"{now},000 fail2ban.actions        [1]: NOTICE  [sshd] Ban 1.1.1.1\n")
+        agent._monitor_once()
+    assert send.call_count == 1

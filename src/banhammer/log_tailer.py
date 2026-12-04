@@ -1,3 +1,4 @@
+import glob
 import ipaddress
 import os
 import re
@@ -57,13 +58,39 @@ def _read_fingerprint(path: str, position: int) -> bytes | None:
         return None
 
 
+_COMPRESSED = (".gz", ".bz2", ".xz", ".zst", ".z")
+
+
 class LogTailer:
-    def __init__(self, log_path: str):
+    """Follows fail2ban.log and yields ban and unban events.
+
+    *state* is what `state()` returned when the agent last stopped: log path, inode, read
+    position and a fingerprint of what was read last. With it the tailer continues where it
+    stopped, also when the log was rotated in the meantime: then the end of the rotated file
+    is read first. Without it the tailer starts at the end of the file.
+    """
+
+    def __init__(self, log_path: str, state: dict | None = None):
         self.log_path = log_path
         self._inode: int | None = None
         self._position: int = 0
         self._fingerprint: bytes | None = None
-        self._init_position()
+        if state and state.get("log_path") == log_path and state.get("inode") is not None:
+            # poll() checks this against the file as it is now (same file, rotated,
+            # truncated) and decides where to read.
+            self._inode = state["inode"]
+            self._position = max(0, int(state["position"]))
+            self._fingerprint = state.get("fingerprint")
+        else:
+            self._init_position()
+
+    def state(self) -> dict:
+        return {
+            "log_path": self.log_path,
+            "inode": self._inode,
+            "position": self._position,
+            "fingerprint": self._fingerprint,
+        }
 
     def _init_position(self):
         try:
@@ -101,17 +128,37 @@ class LogTailer:
 
         return False
 
+    def _find_rotated(self, inode: int) -> str | None:
+        """The file the log was renamed to (fail2ban.log.1, fail2ban.log-20261204): the
+        uncompressed neighbour with the inode we were reading."""
+        for path in glob.glob(self.log_path + ".*") + glob.glob(self.log_path + "-*"):
+            if path.endswith(_COMPRESSED):
+                continue
+            try:
+                stat = os.stat(path)
+            except OSError:
+                continue
+            if stat.st_ino == inode and os.path.isfile(path):
+                return path
+        return None
+
     def poll(self) -> Iterator[dict]:
         if self._detect_rotation():
+            rotated = self._find_rotated(self._inode) if self._inode is not None else None
+            if rotated is not None:
+                # What was written to the old file after the last poll is read first.
+                yield from self._read(rotated)
             self._position = 0
             self._fingerprint = None
             try:
                 self._inode = os.stat(self.log_path).st_ino
             except FileNotFoundError:
                 return
+        yield from self._read(self.log_path)
 
+    def _read(self, path: str) -> Iterator[dict]:
         try:
-            with open(self.log_path, "rb") as f:
+            with open(path, "rb") as f:
                 f.seek(self._position)
                 try:
                     for raw in f:
@@ -129,6 +176,6 @@ class LogTailer:
                 finally:
                     # Keep the fingerprint in step with the position, also when the
                     # consumer stops early, or the next poll would see a rotation.
-                    self._fingerprint = _read_fingerprint(self.log_path, self._position)
+                    self._fingerprint = _read_fingerprint(path, self._position)
         except FileNotFoundError:
             return

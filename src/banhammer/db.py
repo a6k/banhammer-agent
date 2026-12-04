@@ -67,6 +67,15 @@ class EventDB:
                     )"""
                 )
                 conn.execute(
+                    """CREATE TABLE IF NOT EXISTS tailer_state (
+                        id INTEGER PRIMARY KEY CHECK (id = 1),
+                        log_path TEXT NOT NULL,
+                        inode INTEGER,
+                        position INTEGER NOT NULL,
+                        fingerprint BLOB
+                    )"""
+                )
+                conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_events_created_at ON ban_events(created_at)"
                 )
                 conn.execute(
@@ -143,6 +152,27 @@ class EventDB:
                     )
                 except sqlite3.IntegrityError:
                     pass  # Duplicate event, skip
+
+    def get_tailer_state(self) -> dict | None:
+        """Where the log tailer stopped, so a restart continues there."""
+        with self._lock:
+            with self._session() as conn:
+                row = conn.execute(
+                    "SELECT log_path, inode, position, fingerprint FROM tailer_state WHERE id = 1"
+                ).fetchone()
+        if row is None:
+            return None
+        return {"log_path": row[0], "inode": row[1], "position": row[2],
+                "fingerprint": bytes(row[3]) if row[3] is not None else None}
+
+    def set_tailer_state(self, state: dict):
+        with self._lock:
+            with self._session() as conn:
+                conn.execute(
+                    "INSERT OR REPLACE INTO tailer_state (id, log_path, inode, position, fingerprint) "
+                    "VALUES (1, ?, ?, ?, ?)",
+                    (state["log_path"], state["inode"], state["position"], state["fingerprint"]),
+                )
 
     def get_events(self, limit: int = 50, offset: int = 0) -> list[dict]:
         with self._lock:

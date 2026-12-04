@@ -199,7 +199,7 @@ path prefix) and the API key.
 
 ## Features
 
-- **Live ban feed**: real-time ban/unban events from Fail2Ban logs
+- **Live ban feed**: real-time ban/unban events from Fail2Ban logs. The agent remembers where it stopped reading (inode and position, in its database), so events written while it was stopped, restarted or updated are stored afterwards, also when the log was rotated in the meantime. After a long pause the backlog comes in at 500 events per second-long cycle and is not announced as live. The first start of a version with this feature begins at the end of the log, as before
 - **Geo-IP enrichment**: automatic country/city lookup for banned IPs (GeoLite2 or ip-api.com fallback)
 - **Timeline stats**: hourly ban aggregation for trend charts and heatmaps
 - **Country stats**: ban counts by country for geographic analysis
