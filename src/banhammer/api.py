@@ -6,7 +6,6 @@ import re
 import subprocess
 import threading
 import time
-from importlib.metadata import version as pkg_version
 from typing import Annotated
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
@@ -14,6 +13,7 @@ from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field, field_validator
 
+from banhammer import __version__
 from banhammer.db import EventDB
 
 logger = logging.getLogger("banhammer")
@@ -24,10 +24,9 @@ security = HTTPBearer()
 
 
 def _get_version() -> str:
-    try:
-        return pkg_version("banhammer-agent")
-    except Exception:
-        return "unknown"
+    # Der laufende Code, nicht die Metadaten der Installation: bei einer editierbaren
+    # Installation bleiben die nach einem git pull auf dem alten Stand.
+    return __version__
 
 
 def _get_client_ip(request: Request) -> str:

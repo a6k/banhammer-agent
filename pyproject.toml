@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "banhammer-agent"
-version = "0.2.0"
+dynamic = ["version"]
 description = "Lightweight agent that monitors Fail2Ban and serves a local API"
 readme = "README.md"
 license = {text = "MIT"}
@@ -27,6 +27,9 @@ dev = [
 
 [project.scripts]
 banhammer-agent = "banhammer.cli:main"
+
+[tool.setuptools.dynamic]
+version = {attr = "banhammer.__version__"}
 
 [tool.setuptools.packages.find]
 where = ["src"]

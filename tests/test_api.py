@@ -88,6 +88,17 @@ class TestStatus:
         assert "whitelist" in caps
         assert "bulk_unban" in caps
 
+    def test_status_reports_running_code_version(self, client):
+        from banhammer import __version__
+        data = client.get("/api/v1/status", headers=auth_headers()).json()
+        assert data["version"] == __version__
+        assert __version__ != "unknown"
+
+    def test_version_is_semantic(self):
+        import re
+        from banhammer import __version__
+        assert re.fullmatch(r"\d+\.\d+\.\d+", __version__)
+
 
 # --- /api/v1/events ---
 

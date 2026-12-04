@@ -116,6 +116,31 @@ The agent serves a REST API on port 8443 (configurable). All endpoints are prefi
 Auth header: `Authorization: Bearer bh_your_api_key`
 WebSocket auth: `Authorization: Bearer bh_your_api_key` (same header as REST; query parameter `?token=KEY` still accepted for backwards compatibility)
 
+`/status` reports the agent's `version` and its `capabilities` (for example `geo`, `timeline`,
+`whitelist`, `websocket`). The unauthenticated `/health` endpoint reveals neither.
+
+## Versioning
+
+Releases follow `MAJOR.MINOR.PATCH` and are marked as git tags `vMAJOR.MINOR.PATCH`.
+The version lives in one place, `src/banhammer/__init__.py`, and `pyproject.toml` reads it from
+there. The agent reports exactly that value, so after a `git pull` plus restart it is correct
+without reinstalling the package.
+
+The BanHammer app compares the version an agent reports with the highest version tag of a
+repository. That repository defaults to this one and can be changed in the app's settings, so a
+fork with its own tags works the same way. It also checks that the agent reports the capabilities
+the app relies on.
+
+To publish a release:
+
+```bash
+# 1. raise __version__ in src/banhammer/__init__.py, commit
+git tag v0.3.1
+git push origin main --tags
+```
+
+A tag is enough. A GitHub release object is optional and only adds release notes.
+
 ## Deployment
 
 ### Behind Nginx (recommended)
