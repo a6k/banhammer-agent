@@ -374,6 +374,14 @@ PY
   if [ -e "$CONF_DIR/config.toml" ] || [ -L "$CONF_DIR/config.toml" ]; then
     { [ -f "$CONF_DIR/config.toml" ] && [ ! -L "$CONF_DIR/config.toml" ]; } \
       || die "$CONF_DIR/config.toml is not a regular file"
+    # An older install let the service user own this folder. A second hard link to some other
+    # file would make chown and chmod below change that file's owner and mode too.
+    [ "$(stat -c %h "$CONF_DIR/config.toml")" = 1 ] \
+      || die "$CONF_DIR/config.toml has more than one hard link, refusing to touch it"
+    case "$(stat -c %U "$CONF_DIR/config.toml")" in
+      root|"$SVC_USER") ;;
+      *) die "$CONF_DIR/config.toml belongs to an unexpected user" ;;
+    esac
     say "Keeping the existing configuration"
     if [ -n "${BANHAMMER_API_KEY:-}${BANHAMMER_PATH_PREFIX:-}" ]; then
       warn "BANHAMMER_API_KEY / BANHAMMER_PATH_PREFIX ignored, a configuration already exists"
@@ -426,7 +434,10 @@ PYEOF
   # Root owns it, the service may read it and cannot replace it.
   chown root:"$SVC_USER" "$CONF_DIR/config.toml"
   chmod 0640 "$CONF_DIR/config.toml"
-  chown -hR "$SVC_USER:$SVC_USER" "$DATA_DIR"
+  # Files left behind by root (for example from a restored backup) go back to the service
+  # user. Only files with a single link: a hard link to a file elsewhere would take that
+  # file's owner along.
+  find "$DATA_DIR" -xdev -type f -links 1 ! -user "$SVC_USER" -exec chown -h "$SVC_USER:$SVC_USER" {} +
 
   # ------------------------------------------------------------------- sudoers
 

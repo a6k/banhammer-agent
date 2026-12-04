@@ -34,7 +34,15 @@ def _jail(value: str) -> bool:
     return _JAIL.fullmatch(value) is not None
 
 
+# Python's ipaddress also accepts forms that fail2ban reads differently, for example an
+# IPv6 scope id ("fe80::1%eth0"). Only the characters of a plain address get through, and
+# only then is it parsed.
+_IP_CHARS = re.compile(r"[0-9A-Fa-f:.]{2,45}", re.ASCII)
+
+
 def _ip(value: str) -> bool:
+    if _IP_CHARS.fullmatch(value) is None:
+        return False
     try:
         ipaddress.ip_address(value)
     except ValueError:

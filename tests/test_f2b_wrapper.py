@@ -20,6 +20,8 @@ _loader.exec_module(wrapper)
     ["get", "sshd", "journalmatch"],
     ["set", "sshd", "unbanip", "203.0.113.7"],
     ["set", "sshd", "unbanip", "2001:db8::1"],
+    ["set", "sshd", "unbanip", "2001:DB8::1"],          # upper case, as a person types it
+    ["set", "sshd", "unbanip", "::ffff:192.0.2.1"],      # IPv4-mapped
     ["set", "recidive", "addignoreip", "198.51.100.1"],
     ["set", "recidive", "delignoreip", "198.51.100.1"],
 ])
@@ -44,6 +46,16 @@ def test_the_calls_the_agent_makes_are_allowed(argv):
     ["set", "sshd", "unbanip", "1.2.3.4; id"],
     ["set", "sshd", "unbanip", "1.2.3.0/24"],
     ["set", "sshd", "unbanip", "not-an-ip"],
+    ["set", "sshd", "unbanip", "fe80::1%eth0"],          # scope id, parsed differently
+    ["set", "sshd", "unbanip", "fe80::1%25"],
+    ["set", "sshd", "addignoreip", "::1%lo"],
+    ["set", "sshd", "unbanip", "1.2.3.4%"],
+    ["set", "sshd", "unbanip", " 1.2.3.4"],
+    ["set", "sshd", "unbanip", "1.2.3.4 "],
+    ["set", "sshd", "unbanip", "1.2.3.4\n"],
+    ["set", "sshd", "unbanip", "0x7f.0.0.1"],
+    ["set", "sshd", "unbanip", "2130706433"],            # integer form
+    ["set", "sshd", "unbanip", "example.org"],
     ["set", "sshd", "unbanip", ""],
     ["set", "sshd", "bantime", "10"],
     ["set", "sshd", "banip", "1.2.3.4"],
