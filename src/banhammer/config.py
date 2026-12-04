@@ -20,6 +20,7 @@ DEFAULTS = {
     },
     "agent": {
         "poll_interval": 60,
+        "whitelist_sync_interval": 600,
     },
     "fail2ban": {
         "log_path": "/var/log/fail2ban.log",
@@ -179,6 +180,10 @@ def load_config(path: str) -> dict:
     poll_interval = config["agent"]["poll_interval"]
     if not isinstance(poll_interval, int) or poll_interval < 5:
         raise ValueError("agent.poll_interval must be an integer >= 5")
+
+    sync_interval = config["agent"].get("whitelist_sync_interval", 600)
+    if not isinstance(sync_interval, int) or isinstance(sync_interval, bool) or sync_interval < 60:
+        raise ValueError("agent.whitelist_sync_interval must be an integer >= 60")
 
     retention_days = config["storage"]["retention_days"]
     if not isinstance(retention_days, int) or retention_days < 1:

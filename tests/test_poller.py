@@ -70,3 +70,129 @@ def test_jail_names_with_trailing_newline_are_rejected():
     assert parse_status_output("`- Jail list:\tsshd, bad\n") == ["sshd", "bad"]
     from banhammer.poller import JAIL_RE
     assert JAIL_RE.fullmatch("sshd\n") is None
+
+
+# --- Ein scheiterndes Jail darf die anderen nicht verdecken (0.4.2) ---
+
+import logging
+import subprocess
+
+import pytest
+
+
+def _jail_out(active, total, ips=""):
+    return (f"Status for the jail: x\n`- Actions\n   |- Currently banned:\t{active}\n"
+            f"   |- Total banned:\t{total}\n   `- Banned IP list:\t{ips}")
+
+
+def _poller_with(answers):
+    """Poller whose _run answers from *answers*: dict mapping the argument tuple to a
+    string or to an exception."""
+    from banhammer.poller import Poller
+
+    poller = Poller("/usr/bin/fail2ban-client")
+
+    def fake_run(*args):
+        value = answers[args]
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+    poller._run = fake_run
+    return poller
+
+
+def test_poll_leaves_out_a_failing_jail_and_keeps_the_others():
+    failure = subprocess.CalledProcessError(255, "fail2ban-client")
+    poller = _poller_with({
+        ("status",): "Status\n`- Jail list:\tsshd, postfix, dovecot",
+        ("status", "sshd"): _jail_out(2, 770, "1.2.3.4 5.6.7.8"),
+        ("status", "postfix"): failure,
+        ("status", "dovecot"): _jail_out(0, 0),
+    })
+    result = poller.poll(with_details=False)
+    assert sorted(result) == ["dovecot", "sshd"]
+    assert result["sshd"]["active_bans"] == 2
+
+
+def test_poll_fails_when_every_jail_fails():
+    failure = subprocess.CalledProcessError(255, "fail2ban-client")
+    poller = _poller_with({
+        ("status",): "Status\n`- Jail list:\tsshd, postfix",
+        ("status", "sshd"): failure,
+        ("status", "postfix"): failure,
+    })
+    with pytest.raises(RuntimeError):
+        poller.poll(with_details=False)
+
+
+def test_poll_with_no_jails_is_not_a_failure():
+    poller = _poller_with({("status",): "Status\n`- Jail list:\t"})
+    assert poller.poll(with_details=False) == {}
+
+
+def test_failing_jail_is_logged_when_it_starts_and_when_it_ends(caplog):
+    failure = subprocess.CalledProcessError(255, "fail2ban-client")
+    answers = {
+        ("status",): "Status\n`- Jail list:\tsshd, postfix",
+        ("status", "sshd"): _jail_out(0, 0),
+        ("status", "postfix"): failure,
+    }
+    poller = _poller_with(answers)
+    with caplog.at_level(logging.INFO, logger="banhammer.poller"):
+        poller.poll(with_details=False)
+        poller.poll(with_details=False)
+        poller.poll(with_details=False)
+        assert [r.levelno for r in caplog.records] == [logging.WARNING]
+        assert "postfix" in caplog.records[0].getMessage()
+        answers[("status", "postfix")] = _jail_out(0, 5)
+        poller.poll(with_details=False)
+    assert [r.levelno for r in caplog.records] == [logging.WARNING, logging.INFO]
+
+
+# --- Whitelist in fail2ban erneut setzen (0.4.2) ---
+
+def test_apply_whitelist_sets_every_ip_in_every_jail():
+    from unittest.mock import patch
+    from banhammer.poller import Poller
+
+    poller = Poller("/usr/bin/fail2ban-client")
+    calls = []
+    with patch.object(poller, "get_jail_list", return_value=["sshd", "postfix"]), \
+         patch.object(poller, "_run", side_effect=lambda *a: calls.append(a) or ""):
+        done, failed = poller.apply_whitelist(["203.0.113.9", "2001:db8::1"])
+    assert (done, failed) == (4, 0)
+    assert calls == [
+        ("set", "sshd", "addignoreip", "203.0.113.9"),
+        ("set", "sshd", "addignoreip", "2001:db8::1"),
+        ("set", "postfix", "addignoreip", "203.0.113.9"),
+        ("set", "postfix", "addignoreip", "2001:db8::1"),
+    ]
+
+
+def test_apply_whitelist_counts_failures_and_goes_on():
+    from unittest.mock import patch
+    from banhammer.poller import Poller
+
+    poller = Poller("/usr/bin/fail2ban-client")
+
+    def run(*args):
+        if args[1] == "postfix":
+            raise subprocess.CalledProcessError(255, "x")
+        return ""
+
+    with patch.object(poller, "get_jail_list", return_value=["sshd", "postfix", "dovecot"]), \
+         patch.object(poller, "_run", side_effect=run):
+        assert poller.apply_whitelist(["203.0.113.9"]) == (2, 1)
+
+
+def test_apply_whitelist_skips_values_that_are_not_ip_addresses():
+    from unittest.mock import patch
+    from banhammer.poller import Poller
+
+    poller = Poller("/usr/bin/fail2ban-client")
+    with patch.object(poller, "get_jail_list", return_value=["sshd"]) as jails, \
+         patch.object(poller, "_run", return_value="") as run:
+        assert poller.apply_whitelist(["not-an-ip", "1.2.3.4 actionban x", ""]) == (0, 0)
+    jails.assert_not_called()
+    run.assert_not_called()

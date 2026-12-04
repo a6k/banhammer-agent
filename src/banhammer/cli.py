@@ -78,6 +78,7 @@ class Agent:
         )
         self.server_id = config["agent"]["server_id"]
         self._last_poll = 0.0
+        self._last_whitelist_sync = 0.0
         self.ws_manager = WebSocketManager()
         self._loop = None
 
@@ -145,6 +146,24 @@ class Agent:
             # Prune old events
             retention_days = self.config["storage"]["retention_days"]
             self.db.prune(retention_days)
+
+        # fail2ban keeps `addignoreip` only until it restarts, so the whitelist is set
+        # again in every jail: in the first cycle after start, then at an interval.
+        sync_interval = self.config["agent"].get("whitelist_sync_interval", 600)
+        if now - self._last_whitelist_sync >= sync_interval:
+            self._last_whitelist_sync = now
+            self._sync_whitelist()
+
+    def _sync_whitelist(self):
+        try:
+            ips = self.db.whitelist_list()
+            if not ips:
+                return
+            done, failed = self.poller.apply_whitelist(ips)
+            if failed:
+                logger.warning("Whitelist set in fail2ban: %d calls worked, %d failed", done, failed)
+        except Exception:
+            logger.warning("Setting the whitelist in fail2ban failed", exc_info=True)
 
     async def _monitoring_loop(self):
         """Async monitoring loop that runs blocking calls in a thread."""

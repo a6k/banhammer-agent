@@ -201,3 +201,25 @@ def test_load_config_path_prefix_rejects_trailing_newline(tmp_path):
     )
     with pytest.raises(ValueError, match="path_prefix"):
         load_config(str(config_file))
+
+
+# --- whitelist_sync_interval (0.4.2) ---
+
+def _write_cfg(tmp_path, extra=""):
+    p = tmp_path / "config.toml"
+    p.write_text('[api]\napi_key = "bh_testapikey1234567890abcdef1234"\n[agent]\n' + extra)
+    p.chmod(0o600)
+    return p
+
+
+@pytest.mark.parametrize("value", ["59", "0", '"600"', "true", "10.5"])
+def test_whitelist_sync_interval_must_be_an_integer_of_at_least_60(tmp_path, value):
+    from banhammer.config import load_config
+    with pytest.raises(ValueError, match="whitelist_sync_interval"):
+        load_config(str(_write_cfg(tmp_path, f"whitelist_sync_interval = {value}\n")))
+
+
+def test_whitelist_sync_interval_defaults_to_ten_minutes(tmp_path):
+    from banhammer.config import load_config
+    cfg = load_config(str(_write_cfg(tmp_path)))
+    assert cfg["agent"]["whitelist_sync_interval"] == 600

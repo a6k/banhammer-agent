@@ -262,3 +262,44 @@ def test_status_does_not_create_a_missing_database(tmp_path, capsys):
     cmd_status(argparse.Namespace(config=str(cfg)))
     assert not (tmp_path / "none.db").exists()
     assert "No database yet" in capsys.readouterr().out
+
+
+# --- Whitelist wird in fail2ban erneut gesetzt (0.4.2) ---
+
+@patch("banhammer.cli.Poller")
+def test_agent_sets_the_whitelist_in_the_first_cycle_and_then_at_the_interval(mock_poller_cls, tmp_path):
+    (tmp_path / "fail2ban.log").write_text("")
+    mock_poller_cls.return_value.poll.return_value = {}
+    mock_poller_cls.return_value.apply_whitelist.return_value = (2, 0)
+    config = _make_config(tmp_path)
+    config["agent"]["whitelist_sync_interval"] = 600
+    agent = Agent(config)
+    agent.db.whitelist_add("203.0.113.9")
+
+    agent._monitor_once()
+    agent._monitor_once()
+    assert mock_poller_cls.return_value.apply_whitelist.call_count == 1
+    mock_poller_cls.return_value.apply_whitelist.assert_called_with(["203.0.113.9"])
+
+    agent._last_whitelist_sync -= 601  # interval has passed
+    agent._monitor_once()
+    assert mock_poller_cls.return_value.apply_whitelist.call_count == 2
+
+
+@patch("banhammer.cli.Poller")
+def test_agent_does_not_call_fail2ban_for_an_empty_whitelist(mock_poller_cls, tmp_path):
+    (tmp_path / "fail2ban.log").write_text("")
+    mock_poller_cls.return_value.poll.return_value = {}
+    Agent(_make_config(tmp_path))._monitor_once()
+    mock_poller_cls.return_value.apply_whitelist.assert_not_called()
+
+
+@patch("banhammer.cli.Poller")
+def test_failing_whitelist_sync_does_not_stop_the_cycle(mock_poller_cls, tmp_path):
+    (tmp_path / "fail2ban.log").write_text("")
+    mock_poller_cls.return_value.poll.return_value = {}
+    mock_poller_cls.return_value.apply_whitelist.side_effect = RuntimeError("fail2ban down")
+    agent = Agent(_make_config(tmp_path))
+    agent.db.whitelist_add("203.0.113.9")
+    agent._monitor_once()  # must not raise
+    assert mock_poller_cls.return_value.apply_whitelist.call_count == 1

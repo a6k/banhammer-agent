@@ -1,8 +1,11 @@
 import ipaddress
+import logging
 import os
 import re
 import subprocess
 from datetime import datetime, timedelta, timezone
+
+logger = logging.getLogger(__name__)
 
 ALLOWED_LOG_DIRS = ("/var/log/",)
 
@@ -63,6 +66,9 @@ class Poller:
         self.client_path = client_path
         self.timeout = timeout
         self.use_sudo = use_sudo
+        # Jails whose status call failed in the last poll. A failure is logged when it
+        # starts and when it ends, not on every poll.
+        self._failing_jails: set[str] = set()
 
     def build_cmd(self, *args: str) -> list[str]:
         """Build command list for fail2ban-client, with optional sudo prefix."""
@@ -98,10 +104,21 @@ class Poller:
         if len(jails) > MAX_JAILS:
             jails = jails[:MAX_JAILS]
         jail_data = {}
+        failed = []
         MAX_LOOKUP_IPS = 20
         MAX_DETAIL_LINES_TOTAL = 100  # hard cap: total log lines across all IPs per jail
         for jail in jails:
-            status = self.get_jail_status(jail)
+            try:
+                status = self.get_jail_status(jail)
+            except Exception as exc:
+                # One jail that fails (for example while fail2ban reloads it) must not hide
+                # the others. It is left out of this poll.
+                failed.append(jail)
+                if jail not in self._failing_jails:
+                    logger.warning("fail2ban-client failed for jail %s: %s", jail, exc)
+                continue
+            if jail in self._failing_jails:
+                logger.info("Jail %s answers again", jail)
             # Look up log context for each banned IP
             ip_details = {}
             total_lines = 0
@@ -121,7 +138,35 @@ class Poller:
                 "banned_ips": status["banned_ips"],
                 "ip_details": ip_details,
             }
+        self._failing_jails = set(failed)
+        if jails and not jail_data:
+            # Every jail failed: fail2ban is not answering, which is a failed poll.
+            raise RuntimeError("fail2ban-client failed for every jail")
         return jail_data
+
+    def apply_whitelist(self, ips: list[str]) -> tuple[int, int]:
+        """Set every IP of *ips* as ignored in every jail. fail2ban keeps `addignoreip`
+        only until it restarts, so the agent repeats this. Setting an IP that is already
+        ignored changes nothing. Returns (calls that worked, calls that failed)."""
+        valid = []
+        for ip in ips:
+            try:
+                ipaddress.ip_address(ip)
+            except ValueError:
+                continue
+            valid.append(ip)
+        if not valid:
+            return 0, 0
+        jails = self.get_jail_list()[:50]
+        done = failed = 0
+        for jail in jails:
+            for ip in valid:
+                try:
+                    self._run("set", jail, "addignoreip", ip)
+                    done += 1
+                except Exception:
+                    failed += 1
+        return done, failed
 
     def _validate_log_path(self, path: str) -> bool:
         """CRIT-2: Ensure log path is absolute, under allowed dirs, and a regular file."""
