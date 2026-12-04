@@ -286,22 +286,24 @@ def create_app(
         if poller:
             def _apply_whitelist_add(ip, poller_ref):
                 try:
-                    latest = db.get_latest_status()
-                    jails = poller_ref.get_jail_list()
-                    for jail in jails:
-                        # Only unban if IP is actually banned in this jail
-                        jail_status = (latest or {}).get(jail, {})
-                        banned_ips = jail_status.get("banned_ips", [])
-                        if ip in banned_ips:
+                    # Under the lock the agent's periodic re-set of the whitelist uses too.
+                    with poller_ref.ignore_lock:
+                        latest = db.get_latest_status()
+                        jails = poller_ref.get_jail_list()
+                        for jail in jails:
+                            # Only unban if IP is actually banned in this jail
+                            jail_status = (latest or {}).get(jail, {})
+                            banned_ips = jail_status.get("banned_ips", [])
+                            if ip in banned_ips:
+                                subprocess.run(
+                                    poller_ref.build_cmd("set", jail, "unbanip", ip),
+                                    capture_output=True, text=True, timeout=10,
+                                )
+                            # Always add to ignore list for all jails
                             subprocess.run(
-                                poller_ref.build_cmd("set", jail, "unbanip", ip),
+                                poller_ref.build_cmd("set", jail, "addignoreip", ip),
                                 capture_output=True, text=True, timeout=10,
                             )
-                        # Always add to ignore list for all jails
-                        subprocess.run(
-                            poller_ref.build_cmd("set", jail, "addignoreip", ip),
-                            capture_output=True, text=True, timeout=10,
-                        )
                 except Exception:
                     logger.warning("Failed to apply whitelist to fail2ban for %s", ip)
             try:
@@ -329,12 +331,13 @@ def create_app(
         if poller:
             def _apply_whitelist_delete(ip_addr, poller_ref):
                 try:
-                    jails = poller_ref.get_jail_list()
-                    for jail in jails:
-                        subprocess.run(
-                            poller_ref.build_cmd("set", jail, "delignoreip", ip_addr),
-                            capture_output=True, text=True, timeout=10,
-                        )
+                    with poller_ref.ignore_lock:
+                        jails = poller_ref.get_jail_list()
+                        for jail in jails:
+                            subprocess.run(
+                                poller_ref.build_cmd("set", jail, "delignoreip", ip_addr),
+                                capture_output=True, text=True, timeout=10,
+                            )
                 except Exception:
                     logger.warning("Failed to remove whitelist from fail2ban for %s", ip_addr)
             try:

@@ -422,3 +422,30 @@ class TestPathPrefix:
         client = TestClient(app)
         resp = client.get("/api/v1/health")
         assert resp.status_code == 200
+
+
+# --- Sperre für die Ignore-Listen von fail2ban (0.4.2) ---
+
+class TestWhitelistLock:
+    @staticmethod
+    def _client(db):
+        from unittest.mock import MagicMock
+        poller = MagicMock()
+        poller.get_jail_list.return_value = []
+        poller.ignore_lock = MagicMock()
+        app = create_app(db=db, server_id="test-server", api_key=API_KEY, poller=poller)
+        return TestClient(app), poller
+
+    def test_adding_to_the_whitelist_takes_the_lock(self, db):
+        client, poller = self._client(db)
+        resp = client.post("/api/v1/whitelist", json={"ip": "1.2.3.4"}, headers=auth_headers())
+        assert resp.status_code == 200
+        poller.ignore_lock.__enter__.assert_called_once()
+
+    def test_removing_from_the_whitelist_takes_the_lock(self, db):
+        client, poller = self._client(db)
+        client.post("/api/v1/whitelist", json={"ip": "1.2.3.4"}, headers=auth_headers())
+        poller.ignore_lock.reset_mock()
+        resp = client.delete("/api/v1/whitelist/1.2.3.4", headers=auth_headers())
+        assert resp.status_code == 200
+        poller.ignore_lock.__enter__.assert_called_once()

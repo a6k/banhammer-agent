@@ -196,3 +196,36 @@ def test_apply_whitelist_skips_values_that_are_not_ip_addresses():
         assert poller.apply_whitelist(["not-an-ip", "1.2.3.4 actionban x", ""]) == (0, 0)
     jails.assert_not_called()
     run.assert_not_called()
+
+
+def test_apply_whitelist_skips_an_ip_that_left_the_whitelist_meanwhile():
+    from unittest.mock import patch
+    from banhammer.poller import Poller
+
+    poller = Poller("/usr/bin/fail2ban-client")
+    still = {"203.0.113.9": True, "198.51.100.4": True}
+    calls = []
+
+    def run(*args):
+        calls.append(args)
+        still["198.51.100.4"] = False  # removed through the API after the first call
+        return ""
+
+    with patch.object(poller, "get_jail_list", return_value=["sshd", "postfix"]), \
+         patch.object(poller, "_run", side_effect=run):
+        poller.apply_whitelist(["203.0.113.9", "198.51.100.4"], is_listed=lambda ip: still[ip])
+    assert ("set", "sshd", "addignoreip", "203.0.113.9") in calls
+    assert not any(c[3] == "198.51.100.4" for c in calls)
+
+
+def test_apply_whitelist_holds_the_lock_while_it_calls_fail2ban():
+    from unittest.mock import patch
+    from banhammer.poller import Poller
+
+    poller = Poller("/usr/bin/fail2ban-client")
+    held = []
+    with patch.object(poller, "get_jail_list", return_value=["sshd"]), \
+         patch.object(poller, "_run", side_effect=lambda *a: held.append(poller.ignore_lock.locked()) or ""):
+        poller.apply_whitelist(["203.0.113.9"])
+    assert held == [True]
+    assert not poller.ignore_lock.locked()

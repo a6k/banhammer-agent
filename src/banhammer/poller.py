@@ -3,6 +3,7 @@ import logging
 import os
 import re
 import subprocess
+import threading
 from datetime import datetime, timedelta, timezone
 
 logger = logging.getLogger(__name__)
@@ -69,6 +70,10 @@ class Poller:
         # Jails whose status call failed in the last poll. A failure is logged when it
         # starts and when it ends, not on every poll.
         self._failing_jails: set[str] = set()
+        # Whoever changes a jail's ignore list holds this lock: the API when it adds or
+        # removes a whitelist entry, and the agent when it sets the whitelist again. That
+        # way a re-set cannot put back an IP that was removed a moment before.
+        self.ignore_lock = threading.Lock()
 
     def build_cmd(self, *args: str) -> list[str]:
         """Build command list for fail2ban-client, with optional sudo prefix."""
@@ -144,10 +149,12 @@ class Poller:
             raise RuntimeError("fail2ban-client failed for every jail")
         return jail_data
 
-    def apply_whitelist(self, ips: list[str]) -> tuple[int, int]:
+    def apply_whitelist(self, ips: list[str], is_listed=None) -> tuple[int, int]:
         """Set every IP of *ips* as ignored in every jail. fail2ban keeps `addignoreip`
         only until it restarts, so the agent repeats this. Setting an IP that is already
-        ignored changes nothing. Returns (calls that worked, calls that failed)."""
+        ignored changes nothing. *is_listed(ip)* is asked again, under `ignore_lock`,
+        right before each call: an IP that left the whitelist in the meantime is skipped.
+        Returns (calls that worked, calls that failed)."""
         valid = []
         for ip in ips:
             try:
@@ -161,11 +168,14 @@ class Poller:
         done = failed = 0
         for jail in jails:
             for ip in valid:
-                try:
-                    self._run("set", jail, "addignoreip", ip)
-                    done += 1
-                except Exception:
-                    failed += 1
+                with self.ignore_lock:
+                    if is_listed is not None and not is_listed(ip):
+                        continue
+                    try:
+                        self._run("set", jail, "addignoreip", ip)
+                        done += 1
+                    except Exception:
+                        failed += 1
         return done, failed
 
     def _validate_log_path(self, path: str) -> bool:

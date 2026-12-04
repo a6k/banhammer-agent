@@ -279,7 +279,9 @@ def test_agent_sets_the_whitelist_in_the_first_cycle_and_then_at_the_interval(mo
     agent._monitor_once()
     agent._monitor_once()
     assert mock_poller_cls.return_value.apply_whitelist.call_count == 1
-    mock_poller_cls.return_value.apply_whitelist.assert_called_with(["203.0.113.9"])
+    args, kwargs = mock_poller_cls.return_value.apply_whitelist.call_args
+    assert args == (["203.0.113.9"],)
+    assert kwargs["is_listed"] == agent.db.whitelist_contains
 
     agent._last_whitelist_sync -= 601  # interval has passed
     agent._monitor_once()

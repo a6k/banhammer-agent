@@ -159,7 +159,7 @@ class Agent:
             ips = self.db.whitelist_list()
             if not ips:
                 return
-            done, failed = self.poller.apply_whitelist(ips)
+            done, failed = self.poller.apply_whitelist(ips, is_listed=self.db.whitelist_contains)
             if failed:
                 logger.warning("Whitelist set in fail2ban: %d calls worked, %d failed", done, failed)
         except Exception:
