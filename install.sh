@@ -435,9 +435,11 @@ PYEOF
   chown root:"$SVC_USER" "$CONF_DIR/config.toml"
   chmod 0640 "$CONF_DIR/config.toml"
   # Files left behind by root (for example from a restored backup) go back to the service
-  # user. Only files with a single link: a hard link to a file elsewhere would take that
-  # file's owner along.
-  find "$DATA_DIR" -xdev -type f -links 1 ! -user "$SVC_USER" -exec chown -h "$SVC_USER:$SVC_USER" {} +
+  # user. The service is stopped first, so nothing in the folder changes while root walks it,
+  # and only files with a single link are touched: a hard link to a file elsewhere would take
+  # that file's owner along. -execdir looks up only the last path component.
+  systemctl stop "$SERVICE" 2>/dev/null || true
+  find "$DATA_DIR" -xdev -type f -links 1 ! -user "$SVC_USER" -execdir chown -h "$SVC_USER:$SVC_USER" {} +
 
   # ------------------------------------------------------------------- sudoers
 
