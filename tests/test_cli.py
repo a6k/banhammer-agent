@@ -198,3 +198,55 @@ def test_show_key_without_config_explains(dirs, capsys):
         cmd_show_key(argparse.Namespace(config=str(dirs / "gibt-es-nicht.toml"), domain=None, field=None))
     assert exc.value.code == 1
     assert "banhammer-agent init" in capsys.readouterr().err
+
+
+# --- Fehlerverhalten des Poll-Laufs, Logging, Geheimnisse ---
+
+@patch("banhammer.cli.Poller")
+def test_failed_poll_is_retried_after_the_interval_not_every_cycle(mock_poller_cls, tmp_path):
+    (tmp_path / "fail2ban.log").write_text("")
+    mock_poller_cls.return_value.poll.side_effect = RuntimeError("fail2ban-client failed")
+    agent = Agent(_make_config(tmp_path))
+    agent._monitor_once()
+    agent._monitor_once()
+    agent._monitor_once()
+    assert mock_poller_cls.return_value.poll.call_count == 1
+
+
+@patch("banhammer.cli.Poller")
+def test_agent_polls_without_ip_details(mock_poller_cls, tmp_path):
+    (tmp_path / "fail2ban.log").write_text("")
+    mock_poller_cls.return_value.poll.return_value = {}
+    Agent(_make_config(tmp_path))._monitor_once()
+    mock_poller_cls.return_value.poll.assert_called_once_with(with_details=False)
+
+
+def test_invalid_api_key_is_not_echoed(dirs, monkeypatch, capsys):
+    monkeypatch.setenv("BANHAMMER_API_KEY", "bh_geheimergeheimergeheimer!")
+    with pytest.raises(SystemExit):
+        cmd_init(argparse.Namespace())
+    assert "geheimer" not in capsys.readouterr().err
+
+
+def test_init_rejects_trailing_newline(dirs, monkeypatch):
+    monkeypatch.setenv("BANHAMMER_API_KEY", "bh_" + "a1" * 16 + "\n")
+    with pytest.raises(SystemExit):
+        cmd_init(argparse.Namespace())
+    assert not (dirs / "config.toml").exists()
+
+
+def test_logging_hides_httpx_urls_and_tokens():
+    import logging
+    from banhammer.cli import setup_logging
+
+    setup_logging()
+    assert logging.getLogger("httpx").getEffectiveLevel() >= logging.WARNING
+
+    record = logging.LogRecord(
+        "uvicorn.error", logging.INFO, __file__, 1,
+        '%s - "WebSocket %s" [accepted]', ("1.2.3.4:5", "/p/api/v1/ws?token=bh_secret123&x=1"), None,
+    )
+    for f in logging.getLogger("uvicorn.error").filters:
+        f.filter(record)
+    assert "bh_secret123" not in record.getMessage()
+    assert "token=***&x=1" in record.getMessage()

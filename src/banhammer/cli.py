@@ -31,6 +31,36 @@ CONFIG_DIR = Path("/etc/banhammer")
 DATA_DIR = Path("/var/lib/banhammer")
 
 
+_TOKEN_IN_URL = re.compile(r"([?&](?:token|license_key)=)[^&\s\"']+")
+
+
+class _RedactSecrets(logging.Filter):
+    """uvicorn logs the full path with query string when a WebSocket connects, so a
+    client that still sends ?token=KEY would put the API key into the journal."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            message = record.getMessage()
+        except Exception:
+            return True
+        redacted = _TOKEN_IN_URL.sub(r"\1***", message)
+        if redacted != message:
+            record.msg, record.args = redacted, ()
+        return True
+
+
+def setup_logging() -> None:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(name)s %(levelname)s %(message)s",
+    )
+    # httpx logs every request URL at INFO, and the MaxMind URL carries the license key.
+    for noisy in ("httpx", "httpcore"):
+        logging.getLogger(noisy).setLevel(logging.WARNING)
+    for name in ("uvicorn", "uvicorn.error", "uvicorn.access"):
+        logging.getLogger(name).addFilter(_RedactSecrets())
+
+
 class Agent:
     def __init__(self, config: dict):
         self.config = config
@@ -48,7 +78,6 @@ class Agent:
         )
         self.server_id = config["agent"]["server_id"]
         self._last_poll = 0.0
-        self._last_heartbeat = 0.0
         self.ws_manager = WebSocketManager()
         self._loop = None
 
@@ -92,10 +121,13 @@ class Agent:
                     self.ws_manager.broadcast("ban_event", event_data), self._loop
                 )
 
-        # Poll fail2ban-client periodically
+        # Poll fail2ban-client periodically. The time is taken before the attempt: when
+        # fail2ban-client fails, the next try comes after poll_interval, not after one
+        # second (that was 85000 failed calls and log lines a day).
         if now - self._last_poll >= poll_interval:
+            self._last_poll = now
             try:
-                jails = self.poller.poll()
+                jails = self.poller.poll(with_details=False)
                 # Strip ip_details before storing and broadcasting — may contain
                 # usernames/password fragments from failed SSH logins (data minimization).
                 safe_jails = {
@@ -103,7 +135,6 @@ class Agent:
                     for jail, data in jails.items()
                 }
                 self.db.save_status(safe_jails)
-                self._last_poll = now
                 if self._loop:
                     asyncio.run_coroutine_threadsafe(
                         self.ws_manager.broadcast("status_update", safe_jails), self._loop
@@ -136,7 +167,11 @@ class Agent:
         db_path = geo_config.get("geoip_db_path")
         license_key = geo_config.get("maxmind_license_key")
         if db_path:
-            await asyncio.to_thread(check_and_update, db_path, license_key)
+            updated = await asyncio.to_thread(check_and_update, db_path, license_key)
+            if updated:
+                # The reader opened in __init__ is missing (first download) or still
+                # on the old file.
+                await asyncio.to_thread(self.geo.reload, db_path)
 
         # Resolve server location in a thread to avoid blocking the event loop.
         # Only run if a geo backend is available (a GeoLite2 reader, or the opt-in
@@ -211,20 +246,17 @@ class Agent:
 
 def cmd_run(args):
     config = load_config(args.config)
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s %(name)s %(levelname)s %(message)s",
-    )
+    setup_logging()
     agent = Agent(config)
     agent.run()
 
 
 # Everything below is written into a TOML file, so every value is checked against a
 # strict pattern instead of being escaped.
-_API_KEY_RE = re.compile(r"^bh_[A-Za-z0-9]{16,64}$")
-_PREFIX_RE = re.compile(r"^/[A-Za-z0-9]{6,32}$")
-_SERVER_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
-_PATH_RE = re.compile(r"^/[A-Za-z0-9._/-]{1,200}$")
+_API_KEY_RE = re.compile(r"bh_[A-Za-z0-9]{16,64}")
+_PREFIX_RE = re.compile(r"/[A-Za-z0-9]{6,32}")
+_SERVER_ID_RE = re.compile(r"[A-Za-z0-9._-]{1,64}")
+_PATH_RE = re.compile(r"/[A-Za-z0-9._/-]{1,200}")
 
 
 def _option(args, name: str, env: str):
@@ -238,9 +270,12 @@ def _option(args, name: str, env: str):
     return os.environ.get(env) or None
 
 
-def _checked(value: str, pattern, what: str) -> str:
-    if not pattern.match(value):
-        print(f"Invalid {what}: {value!r}", file=sys.stderr)
+def _checked(value: str, pattern, what: str, secret: bool = False) -> str:
+    # fullmatch: "$" in a pattern also matches before a trailing newline, which would
+    # break the TOML string it is written into. A secret is never echoed.
+    if not pattern.fullmatch(value):
+        shown = "(not shown)" if secret else repr(value)
+        print(f"Invalid {what}: {shown}", file=sys.stderr)
         sys.exit(2)
     return value
 
@@ -262,7 +297,7 @@ def cmd_init(args):
         path_prefix = "/" + path_prefix
     server_id = _option(args, "server_id", "BANHAMMER_SERVER_ID") or socket.gethostname()
     client_path = getattr(args, "fail2ban_client", None) or "/usr/bin/fail2ban-client"
-    _checked(api_key, _API_KEY_RE, "API key (expected bh_ and 16-64 letters or digits)")
+    _checked(api_key, _API_KEY_RE, "API key (expected bh_ and 16-64 letters or digits)", secret=True)
     _checked(path_prefix, _PREFIX_RE, "path prefix (expected / and 6-32 letters or digits)")
     _checked(server_id, _SERVER_ID_RE, "server id")
     _checked(client_path, _PATH_RE, "fail2ban-client path")
@@ -342,7 +377,7 @@ def cmd_show_key(args):
 
     domain = getattr(args, "domain", None)
     if domain:
-        _checked(domain, re.compile(r"^[A-Za-z0-9.-]{1,253}$"), "domain")
+        _checked(domain, re.compile(r"[A-Za-z0-9.-]{1,253}"), "domain")
         print(f"URL:      https://{domain}{path_prefix}")
     else:
         print(f"Path prefix: {path_prefix}")
@@ -368,7 +403,7 @@ def cmd_status(args):
 def cmd_backfill(args):
     """Backfill geo data for existing events missing geo info."""
     config = load_config(args.config)
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
+    setup_logging()
     db_inst = EventDB(config["storage"]["db_path"])
     geo_config = config.get("geo", {})
     geo = GeoIPService(
@@ -404,20 +439,21 @@ def cmd_backfill(args):
 
 def cmd_update_geodb(args):
     config = load_config(args.config)
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
+    setup_logging()
     geo_config = config.get("geo", {})
     db_path = geo_config.get("geoip_db_path")
     license_key = geo_config.get("maxmind_license_key")
     if not db_path:
-        print("Error: geo.geoip_db_path not configured")
-        return
+        print("Error: geo.geoip_db_path not configured", file=sys.stderr)
+        sys.exit(1)
     if not license_key:
-        print("Error: geo.maxmind_license_key not configured")
-        return
+        print("Error: geo.maxmind_license_key not configured", file=sys.stderr)
+        sys.exit(1)
     if download_geodb(license_key, db_path):
         print(f"GeoLite2 database updated: {db_path}")
     else:
-        print("Failed to update GeoLite2 database")
+        print("Failed to update GeoLite2 database", file=sys.stderr)
+        sys.exit(1)
 
 
 def main():

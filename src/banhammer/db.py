@@ -1,3 +1,4 @@
+import contextlib
 import json
 import os
 import sqlite3
@@ -20,9 +21,21 @@ class EventDB:
         conn.execute("PRAGMA foreign_keys=ON")
         return conn
 
+    @contextlib.contextmanager
+    def _session(self):
+        """A connection that commits on success, rolls back on error and is always closed.
+        sqlite3's own context manager only commits or rolls back: the connection stays
+        open until the garbage collector gets to it, and every call opens a new one."""
+        conn = self._connect()
+        try:
+            with conn:
+                yield conn
+        finally:
+            conn.close()
+
     def _init_db(self):
         with self._lock:
-            with self._connect() as conn:
+            with self._session() as conn:
                 conn.execute("PRAGMA journal_mode=WAL")
                 conn.execute(
                     """CREATE TABLE IF NOT EXISTS ban_events (
@@ -92,7 +105,7 @@ class EventDB:
         if timestamp.endswith("+00:00"):
             timestamp = timestamp[:-6] + "Z"
         with self._lock:
-            with self._connect() as conn:
+            with self._session() as conn:
                 try:
                     conn.execute(
                         "INSERT INTO ban_events "
@@ -120,7 +133,7 @@ class EventDB:
         if timestamp.endswith("+00:00"):
             timestamp = timestamp[:-6] + "Z"
         with self._lock:
-            with self._connect() as conn:
+            with self._session() as conn:
                 try:
                     conn.execute(
                         "INSERT INTO ban_events "
@@ -133,7 +146,7 @@ class EventDB:
 
     def get_events(self, limit: int = 50, offset: int = 0) -> list[dict]:
         with self._lock:
-            with self._connect() as conn:
+            with self._session() as conn:
                 rows = conn.execute(
                     "SELECT id, type, jail, ip, timestamp, lat, lon, country_code, country_name, city "
                     "FROM ban_events "
@@ -159,7 +172,7 @@ class EventDB:
     def get_events_missing_geo(self, limit: int = 500, min_id: int = 0) -> list[tuple[int, str]]:
         """Return (id, ip) for events where country_code IS NULL, in batches."""
         with self._lock:
-            with self._connect() as conn:
+            with self._session() as conn:
                 rows = conn.execute(
                     "SELECT id, ip FROM ban_events WHERE country_code IS NULL AND id > ? ORDER BY id ASC LIMIT ?",
                     (min_id, limit),
@@ -178,7 +191,7 @@ class EventDB:
     ):
         """Update geo fields for one event."""
         with self._lock:
-            with self._connect() as conn:
+            with self._session() as conn:
                 conn.execute(
                     "UPDATE ban_events SET lat=?, lon=?, country_code=?, country_name=?, city=? "
                     "WHERE id=?",
@@ -187,12 +200,12 @@ class EventDB:
 
     def count_events(self) -> int:
         with self._lock:
-            with self._connect() as conn:
+            with self._session() as conn:
                 return conn.execute("SELECT COUNT(*) FROM ban_events").fetchone()[0]
 
     def top_attackers(self, limit: int = 10) -> list[dict]:
         with self._lock:
-            with self._connect() as conn:
+            with self._session() as conn:
                 rows = conn.execute(
                     "SELECT ip, COUNT(*) as ban_count, MIN(timestamp) as first_seen, MAX(timestamp) as last_seen "
                     "FROM ban_events "
@@ -211,7 +224,7 @@ class EventDB:
         # Convert to ISO8601 for string comparison (SQLite sorts ISO8601 strings correctly)
         cutoff = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(cutoff_time))
         with self._lock:
-            with self._connect() as conn:
+            with self._session() as conn:
                 rows = conn.execute(
                     "SELECT strftime('%Y-%m-%dT%H:00:00Z', timestamp) as hour, "
                     "jail, COUNT(*) as cnt "
@@ -230,7 +243,7 @@ class EventDB:
 
     def bans_by_jail(self) -> dict[str, int]:
         with self._lock:
-            with self._connect() as conn:
+            with self._session() as conn:
                 rows = conn.execute(
                     "SELECT jail, COUNT(*) FROM ban_events "
                     "WHERE type = 'ban' GROUP BY jail LIMIT 500"
@@ -239,7 +252,7 @@ class EventDB:
 
     def bans_since(self, since_timestamp: float) -> int:
         with self._lock:
-            with self._connect() as conn:
+            with self._session() as conn:
                 return conn.execute(
                     "SELECT COUNT(*) FROM ban_events WHERE type = 'ban' AND created_at >= ?",
                     (since_timestamp,),
@@ -248,7 +261,7 @@ class EventDB:
     def countries_stats(self) -> dict:
         """Return ban counts grouped by country (geo-resolved events only)."""
         with self._lock:
-            with self._connect() as conn:
+            with self._session() as conn:
                 rows = conn.execute(
                     "SELECT country_code, country_name, COUNT(*) as ban_count "
                     "FROM ban_events "
@@ -266,12 +279,12 @@ class EventDB:
     def prune(self, retention_days: int):
         cutoff = time.time() - (retention_days * 86400)
         with self._lock:
-            with self._connect() as conn:
+            with self._session() as conn:
                 conn.execute("DELETE FROM ban_events WHERE created_at < ?", (cutoff,))
 
     def save_status(self, jails_data: dict):
         with self._lock:
-            with self._connect() as conn:
+            with self._session() as conn:
                 conn.execute(
                     "INSERT INTO status_snapshots (data, created_at) VALUES (?, ?)",
                     (json.dumps(jails_data), time.time()),
@@ -284,7 +297,7 @@ class EventDB:
 
     def get_latest_status(self) -> dict | None:
         with self._lock:
-            with self._connect() as conn:
+            with self._session() as conn:
                 row = conn.execute(
                     "SELECT data FROM status_snapshots ORDER BY id DESC LIMIT 1"
                 ).fetchone()
@@ -301,7 +314,7 @@ class EventDB:
     def whitelist_add(self, ip: str):
         """Add an IP to the whitelist (idempotent)."""
         with self._lock:
-            with self._connect() as conn:
+            with self._session() as conn:
                 conn.execute(
                     "INSERT OR IGNORE INTO whitelist (ip, created_at) VALUES (?, ?)",
                     (ip, time.time()),
@@ -310,14 +323,14 @@ class EventDB:
     def whitelist_remove(self, ip: str) -> bool:
         """Remove an IP from the whitelist. Returns True if it existed."""
         with self._lock:
-            with self._connect() as conn:
+            with self._session() as conn:
                 cursor = conn.execute("DELETE FROM whitelist WHERE ip = ?", (ip,))
                 return cursor.rowcount > 0
 
     def whitelist_list(self) -> list[str]:
         """Return all whitelisted IPs ordered by creation time (newest first)."""
         with self._lock:
-            with self._connect() as conn:
+            with self._session() as conn:
                 rows = conn.execute(
                     "SELECT ip FROM whitelist ORDER BY created_at DESC LIMIT 10000"
                 ).fetchall()
@@ -326,7 +339,7 @@ class EventDB:
     def whitelist_contains(self, ip: str) -> bool:
         """Check if an IP is in the whitelist."""
         with self._lock:
-            with self._connect() as conn:
+            with self._session() as conn:
                 row = conn.execute(
                     "SELECT 1 FROM whitelist WHERE ip = ?", (ip,)
                 ).fetchone()
