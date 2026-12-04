@@ -397,3 +397,79 @@ def test_a_fresh_event_is_still_broadcast_live(mock_poller_cls, tmp_path):
             f.write(f"{now},000 fail2ban.actions        [1]: NOTICE  [sshd] Ban 1.1.1.1\n")
         agent._monitor_once()
     assert send.call_count == 1
+
+
+# --- GeoLite2 bleibt auch bei langer Laufzeit aktuell ---
+
+class _StopLoop(Exception):
+    pass
+
+
+def _run_geodb_loop(agent, db_path, sleeps, downloads, steps):
+    """Run the refresh loop for `steps` sleeps; record the sleeps and the downloads."""
+    async def fake_sleep(delay):
+        sleeps.append(delay)
+        if len(sleeps) > steps:
+            raise _StopLoop
+
+    def fake_download(key, path):
+        downloads.append(path)
+        return downloads_result.pop(0)
+
+    downloads_result = list(agent._test_results)
+    with patch("banhammer.cli.asyncio.sleep", fake_sleep), \
+         patch("banhammer.cli.download_geodb", fake_download):
+        with pytest.raises(_StopLoop):
+            asyncio.run(agent._geodb_refresh_loop(str(db_path), "key"))
+
+
+@patch("banhammer.cli.Poller")
+def test_geodb_loop_does_not_download_a_fresh_file(_poller, tmp_path):
+    (tmp_path / "fail2ban.log").write_text("")
+    db = tmp_path / "GeoLite2-City.mmdb"
+    db.write_bytes(b"x")
+    agent = Agent(_make_config(tmp_path))
+    agent._test_results = []
+    sleeps, downloads = [], []
+    _run_geodb_loop(agent, db, sleeps, downloads, steps=2)
+    assert downloads == []
+    assert sleeps[:3] == [86400, 86400, 86400]
+
+
+@patch("banhammer.cli.Poller")
+def test_geodb_loop_downloads_an_old_file_and_reloads(_poller, tmp_path):
+    import os
+
+    (tmp_path / "fail2ban.log").write_text("")
+    db = tmp_path / "GeoLite2-City.mmdb"
+    db.write_bytes(b"x")
+    old = time.time() - 40 * 86400
+    os.utime(db, (old, old))
+    agent = Agent(_make_config(tmp_path))
+    agent.geo = MagicMock()
+    agent._test_results = [True]
+    sleeps, downloads = [], []
+    _run_geodb_loop(agent, db, sleeps, downloads, steps=1)
+    assert downloads == [str(db)]
+    agent.geo.reload.assert_called_once_with(str(db))
+    assert sleeps[0] == 3600  # stale at start: first look after an hour
+    assert sleeps[1] == 86400  # then the normal interval
+
+
+@patch("banhammer.cli.Poller")
+def test_geodb_loop_retries_after_an_hour_when_the_download_fails(_poller, tmp_path):
+    import os
+
+    (tmp_path / "fail2ban.log").write_text("")
+    db = tmp_path / "GeoLite2-City.mmdb"
+    db.write_bytes(b"x")
+    old = time.time() - 40 * 86400
+    os.utime(db, (old, old))
+    agent = Agent(_make_config(tmp_path))
+    agent.geo = MagicMock()
+    agent._test_results = [False, False]
+    sleeps, downloads = [], []
+    _run_geodb_loop(agent, db, sleeps, downloads, steps=2)
+    assert len(downloads) == 2
+    agent.geo.reload.assert_not_called()
+    assert sleeps[:3] == [3600, 3600, 3600]

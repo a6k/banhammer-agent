@@ -21,7 +21,7 @@ from banhammer.db import EventDB
 from banhammer.geo import GeoIPService
 from banhammer.log_tailer import LogTailer
 from banhammer.poller import Poller
-from banhammer.geodb_updater import check_and_update, download_geodb
+from banhammer.geodb_updater import check_and_update, db_age_days, download_geodb
 from banhammer.websocket import WebSocketManager
 
 logger = logging.getLogger("banhammer")
@@ -61,6 +61,9 @@ def setup_logging() -> None:
         logging.getLogger(name).addFilter(_RedactSecrets())
 
 
+GEODB_MAX_AGE_DAYS = 30
+GEODB_CHECK_INTERVAL = 86400  # seconds between checks while the file is fresh
+GEODB_RETRY_INTERVAL = 3600  # seconds until the next try after a failed download
 MAX_EVENTS_PER_CYCLE = 500
 LIVE_EVENT_MAX_AGE = 120  # seconds
 
@@ -193,6 +196,25 @@ class Agent:
         except Exception:
             logger.warning("Setting the whitelist in fail2ban failed", exc_info=True)
 
+    async def _geodb_refresh_loop(self, db_path: str, license_key: str):
+        """Keep the GeoLite2 file current while the agent runs. The check at startup alone
+        leaves an agent that runs for months on an old file. The download runs in a thread,
+        so it does not hold up the monitoring."""
+        age = db_age_days(db_path)
+        delay = GEODB_CHECK_INTERVAL if age is not None and age <= GEODB_MAX_AGE_DAYS else GEODB_RETRY_INTERVAL
+        while True:
+            await asyncio.sleep(delay)
+            age = db_age_days(db_path)
+            if age is not None and age <= GEODB_MAX_AGE_DAYS:
+                delay = GEODB_CHECK_INTERVAL
+                continue
+            ok = await asyncio.to_thread(download_geodb, license_key, db_path)
+            if ok:
+                await asyncio.to_thread(self.geo.reload, db_path)
+                delay = GEODB_CHECK_INTERVAL
+            else:
+                delay = GEODB_RETRY_INTERVAL
+
     async def _monitoring_loop(self):
         """Async monitoring loop that runs blocking calls in a thread."""
         logger.info("Monitoring loop started (server_id=%s)", self.server_id)
@@ -273,10 +295,17 @@ class Agent:
         )
 
         # Run both concurrently
-        await asyncio.gather(
-            self._monitoring_loop(),
-            server.serve(),
-        )
+        geodb_task = None
+        if db_path and license_key:
+            geodb_task = asyncio.create_task(self._geodb_refresh_loop(db_path, license_key))
+        try:
+            await asyncio.gather(
+                self._monitoring_loop(),
+                server.serve(),
+            )
+        finally:
+            if geodb_task:
+                geodb_task.cancel()
 
     def _shutdown(self, server):
         if not self.running:

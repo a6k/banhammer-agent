@@ -206,7 +206,7 @@ path prefix) and the API key.
 - **Whitelist management**: add/remove IPs from the Fail2Ban ignore list. Fail2Ban keeps `addignoreip` only until it restarts, so the agent sets the whitelist again in every jail after it starts and then every `whitelist_sync_interval` seconds (default 600)
 - **Bulk unban**: unban multiple IPs in one request
 - **WebSocket real-time**: instant ban events via WebSocket, no polling delay
-- **GeoLite2 auto-update**: automatic database refresh when older than 30 days
+- **GeoLite2 auto-update**: with a `maxmind_license_key` the agent checks the database at start and then once a day, and downloads a new one when it is older than 30 days. After a failed download it tries again after an hour. A running agent loads the new file without a restart
 - **Capability advertisement**: the app auto-detects supported features
 
 ## API
