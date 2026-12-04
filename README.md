@@ -1,6 +1,6 @@
 # BanHammer Agent
 
-Lightweight server agent that monitors Fail2Ban activity and serves a local REST API. Connects directly to the BanHammer macOS/iOS app — no central server required. Your data stays on your server.
+Lightweight server agent that monitors Fail2Ban activity and serves a local REST API. Connects directly to the BanHammer macOS/iOS app, no central server required. Your data stays on your server.
 
 ## How it works
 
@@ -55,6 +55,45 @@ Show the values again at any time: `sudo banhammer-agent show-key --domain examp
 Python versions the installer warns and uses the unpinned dependencies from `pyproject.toml`.
 The build backend (setuptools) is fetched from PyPI without a hash in both cases.
 
+### Updating
+
+Run the install command again. It installs the highest version tag, keeps `config.toml` and the
+database, restarts the service and prints the URL and key again.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/a6k/banhammer-agent/main/install.sh \
+  | sudo bash -s -- --domain example.org
+```
+
+Leave out `--nginx` unless the agent is not yet connected to your server block: without it nginx
+is not touched. `--domain` is optional on an update; it makes the installer check the public URL.
+
+An update:
+
+- checks out the version tag and installs the dependencies from `requirements.lock`
+- rewrites the sudo wrapper and replaces `/etc/sudoers.d/banhammer` with the single wrapper rule
+- points `client_path` and `use_sudo` in the configuration at the wrapper and sets the file to
+  `root:banhammer 0640`
+- restarts the service and waits until it reports its jails
+
+That also converts an install from before the wrapper (sudoers patterns like `set * unbanip *`) in
+one run. Afterwards the agent reports the new version in `/api/v1/status`, and the BanHammer app
+stops showing "Agent update recommended" for that server.
+
+Before updating an older install:
+
+- **Back up** `/etc/banhammer`, `/etc/sudoers.d/banhammer` and `/var/lib/banhammer`. The installer
+  has no rollback for the sudoers file.
+- **No manual edits in `/opt/banhammer-agent`.** The installer stops with "has local changes" if a
+  tracked file was edited. Save your copy, then `git -C /opt/banhammer-agent checkout -- FILE`.
+- **No quotes around switches.** `use_sudo` and `allow_http_fallback` must be `true` or `false`.
+  From 0.4.1 the agent refuses to start with `use_sudo = "true"`.
+- **Time zone.** From 0.4.1 the Fail2Ban log is read as the server's local time. On a server that
+  is not set to UTC, new events shift against old ones.
+
+The installed copy sits on a detached tag, so `git pull` does not update it, use the installer.
+`--ref v0.4.0` installs an older tag instead of the newest one.
+
 ### Manual install
 
 ```bash
@@ -102,19 +141,19 @@ path prefix) and the API key.
 
 ## Features
 
-- **Live ban feed** — real-time ban/unban events from Fail2Ban logs
-- **Geo-IP enrichment** — automatic country/city lookup for banned IPs (GeoLite2 or ip-api.com fallback)
-- **Timeline stats** — hourly ban aggregation for trend charts and heatmaps
-- **Country stats** — ban counts by country for geographic analysis
-- **Whitelist management** — add/remove IPs from the Fail2Ban ignore list
-- **Bulk unban** — unban multiple IPs in one request
-- **WebSocket real-time** — instant ban events via WebSocket, no polling delay
-- **GeoLite2 auto-update** — automatic database refresh when older than 30 days
-- **Capability advertisement** — the app auto-detects supported features
+- **Live ban feed**: real-time ban/unban events from Fail2Ban logs
+- **Geo-IP enrichment**: automatic country/city lookup for banned IPs (GeoLite2 or ip-api.com fallback)
+- **Timeline stats**: hourly ban aggregation for trend charts and heatmaps
+- **Country stats**: ban counts by country for geographic analysis
+- **Whitelist management**: add/remove IPs from the Fail2Ban ignore list
+- **Bulk unban**: unban multiple IPs in one request
+- **WebSocket real-time**: instant ban events via WebSocket, no polling delay
+- **GeoLite2 auto-update**: automatic database refresh when older than 30 days
+- **Capability advertisement**: the app auto-detects supported features
 
 ## API
 
-The agent serves a REST API on port 8443 (configurable). All endpoints are prefixed with a random path (e.g. `/x7k9m2p4q8w1`) generated during `init` — this makes the API invisible to port scanners.
+The agent serves a REST API on port 8443 (configurable). All endpoints are prefixed with a random path (e.g. `/x7k9m2p4q8w1`) generated during `init`. This makes the API invisible to port scanners.
 
 | Method | Endpoint | Auth | Description |
 |--------|----------|------|-------------|
@@ -141,8 +180,8 @@ WebSocket auth: `Authorization: Bearer bh_your_api_key` (same header as REST; qu
 
 Releases follow `MAJOR.MINOR.PATCH` and are marked as git tags `vMAJOR.MINOR.PATCH`.
 The version lives in one place, `src/banhammer/__init__.py`, and `pyproject.toml` reads it from
-there. The agent reports exactly that value, so after a `git pull` plus restart it is correct
-without reinstalling the package.
+there. The agent reports exactly that value, so it is correct after every
+[update](#updating) without extra steps.
 
 The BanHammer app compares the version an agent reports with the highest version tag of a
 repository. That repository defaults to this one and can be changed in the app's settings, so a
@@ -153,17 +192,19 @@ To publish a release:
 
 ```bash
 # 1. raise __version__ in src/banhammer/__init__.py, commit
-git tag v0.3.1
+git tag vX.Y.Z
 git push origin main --tags
 ```
 
-A tag is enough. A GitHub release object is optional and only adds release notes.
+A tag is enough. A GitHub release object is optional and only adds release notes. The installer
+script comes from `main`, the agent source from the newest tag: if a change to `install.sh` needs
+files that are new, push the tag after the commit that adds them.
 
 ## Deployment
 
 ### Behind Nginx (recommended)
 
-The agent listens on localhost:8443. Use a location block on an existing domain — no extra subdomain needed, no trace in DNS:
+The agent listens on localhost:8443. Use a location block on an existing domain, no extra subdomain needed, no trace in DNS:
 
 ```nginx
 # Add to an existing server block (e.g. your mail or web server)
@@ -190,7 +231,7 @@ Replace `x7k9m2p4q8w1` with the `path_prefix` from your config. The app URL beco
 
 ### Cloudflare
 
-**Do not proxy the agent endpoint through Cloudflare's orange-cloud.** Cloudflare forces HTTP/2 on proxied connections, but WebSocket over HTTP/2 (RFC 8441) is not supported by iOS `URLSessionWebSocketTask` — the connection silently fails with a 404. The BanHammer app will fall back to polling instead of receiving live events.
+**Do not proxy the agent endpoint through Cloudflare's orange-cloud.** Cloudflare forces HTTP/2 on proxied connections, but WebSocket over HTTP/2 (RFC 8441) is not supported by iOS `URLSessionWebSocketTask`, so the connection silently fails with a 404. The BanHammer app will fall back to polling instead of receiving live events.
 
 **Workaround:** Create a dedicated DNS subdomain for the agent and set it to **grey-cloud** (DNS-only, no proxy):
 
@@ -301,8 +342,8 @@ poll_interval = 60          # Seconds between Fail2Ban polls
 
 [fail2ban]
 log_path = "/var/log/fail2ban.log"
-client_path = "/usr/bin/fail2ban-client"
-# use_sudo = true           # Required when running as non-root user
+client_path = "/usr/local/sbin/banhammer-f2b"   # the installer sets the sudo wrapper here
+use_sudo = true             # Required when running as non-root user, no quotes
 
 [storage]
 db_path = "/var/lib/banhammer/banhammer.db"
@@ -311,7 +352,7 @@ retention_days = 90         # Auto-delete old events
 [geo]
 # geoip_db_path = "/var/lib/banhammer/GeoLite2-City.mmdb"
 # maxmind_license_key = "your_key"  # enables auto-update
-# allow_http_fallback = false
+# allow_http_fallback = false   # true or false, no quotes
 ```
 
 ## CLI
@@ -319,6 +360,7 @@ retention_days = 90         # Auto-delete old events
 | Command | Description |
 |---------|-------------|
 | `banhammer-agent init` | Generate config and API key |
+| `banhammer-agent show-key` | Show the API key and path prefix the app needs (`--domain`, `--field`) |
 | `banhammer-agent run` | Start monitoring + API server |
 | `banhammer-agent status` | Show local DB stats and API status |
 | `banhammer-agent backfill-geo` | Enrich existing events with geo data |
@@ -329,10 +371,13 @@ retention_days = 90         # Auto-delete old events
 The agent has been through 14 security audits; the macOS/iOS app through 32. Key hardening:
 
 - Runs as dedicated `banhammer` user (not root)
+- sudo may run exactly one program, a wrapper with an allow-list of seven `fail2ban-client` calls
+- Configuration is `root:banhammer 0640`: the service can read it but not replace it
+- API key and license key are kept out of the journal
 - API key with constant-time comparison (`hmac.compare_digest`)
 - TLS enforced for non-loopback binds
 - Random path prefix (obscurity layer on top of auth)
-- Rate limiting (10 req/s per IP)
+- Rate limiting (10 req/s per IP), also on the WebSocket endpoint
 - All subprocess calls use list form (no shell injection)
 - All SQL parameterized (no SQL injection)
 - IP and jail name validation at every boundary
@@ -349,7 +394,7 @@ The agent has been through 14 security audits; the macOS/iOS app through 32. Key
 
 - Python >= 3.10
 - Fail2Ban installed and running
-- Dedicated `banhammer` user with sudo access to fail2ban-client
+- Dedicated `banhammer` user, allowed to run only the sudo wrapper `banhammer-f2b`
 
 ## License
 
