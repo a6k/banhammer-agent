@@ -14,7 +14,12 @@ ProtectHome=yes
 PrivateTmp=yes
 ReadWritePaths=/var/lib/banhammer /etc/banhammer
 LockPersonality=yes
-CapabilityBoundingSet=CAP_DAC_READ_SEARCH
+# CAP_SETUID und CAP_SETGID duerfen nicht fehlen: sudo wechselt damit auf root, um
+# fail2ban-client aufzurufen. Ohne sie scheitert jeder Poll-Lauf mit Exit-Code 1, der
+# Status bleibt auf dem letzten Snapshot stehen und die App zeigt veraltete Zahlen.
+# Commit 16c022d hat beide am 2026-03-18 entfernt, Folge: Snapshots standen bis zum
+# 2026-12-04 still. Gilt nur bei use_sudo=true.
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_SETUID CAP_SETGID
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 # NOTE: NoNewPrivileges=yes is intentionally absent when use_sudo=true in config.toml
 # (sudo is a setuid binary and requires the ability to gain privileges).
