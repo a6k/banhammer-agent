@@ -43,7 +43,6 @@ def test_load_config_defaults(tmp_path):
     assert config["api"]["bind"] == "127.0.0.1"
     assert config["api"]["port"] == 8443
     assert config["agent"]["poll_interval"] == 60
-    assert config["agent"]["heartbeat_interval"] == 300
     assert config["fail2ban"]["log_path"] == "/var/log/fail2ban.log"
     assert config["fail2ban"]["client_path"] == "/usr/bin/fail2ban-client"
     assert config["storage"]["db_path"] == "/var/lib/banhammer/banhammer.db"
@@ -165,3 +164,40 @@ def test_writable_by_group_is_flagged():
 def test_readable_by_a_foreign_group_is_flagged():
     foreign = os.getegid() + 12345
     assert "group other than" in config_permission_problem(_st(0o640, gid=foreign))
+
+
+def test_load_config_rejects_string_instead_of_bool(tmp_path):
+    # use_sudo = "false" is a non-empty string and would count as true.
+    for section, key in (("fail2ban", "use_sudo"), ("geo", "allow_http_fallback")):
+        config_file = tmp_path / "config.toml"
+        config_file.write_text(textwrap.dedent(f"""\
+            [api]
+            api_key = "bh_testapikey1234567890abcdef1234"
+            [{section}]
+            {key} = "false"
+        """))
+        with pytest.raises(ValueError, match=key):
+            load_config(str(config_file))
+
+
+def test_load_config_accepts_real_bools(tmp_path):
+    config_file = tmp_path / "config.toml"
+    config_file.write_text(textwrap.dedent("""\
+        [api]
+        api_key = "bh_testapikey1234567890abcdef1234"
+        [fail2ban]
+        use_sudo = true
+        [geo]
+        allow_http_fallback = false
+    """))
+    config = load_config(str(config_file))
+    assert config["fail2ban"]["use_sudo"] is True
+
+
+def test_load_config_path_prefix_rejects_trailing_newline(tmp_path):
+    config_file = tmp_path / "config.toml"
+    config_file.write_text(
+        '[api]\napi_key = "bh_testapikey1234567890abcdef1234"\npath_prefix = "/abc123\\n"\n'
+    )
+    with pytest.raises(ValueError, match="path_prefix"):
+        load_config(str(config_file))

@@ -58,6 +58,10 @@ class TestStatus:
         resp = client.get("/api/v1/status")
         assert resp.status_code == 401
 
+    def test_status_non_ascii_key_is_401_not_500(self, client):
+        resp = client.get("/api/v1/status", headers={"Authorization": "Bearer k\u00e9y".encode("latin-1")})
+        assert resp.status_code == 401
+
     def test_status_wrong_key(self, client):
         resp = client.get("/api/v1/status", headers={"Authorization": "Bearer wrong"})
         assert resp.status_code == 401
@@ -309,7 +313,8 @@ class TestUnban:
             assert resp.status_code != 422, f"jail={jail} should be valid"
 
     def test_unban_invalid_jail_names(self, client):
-        for jail in ["ssh; ls", "jail name", "jail/path", ""]:
+        # "sshd\n" must not slip through ("$" matches before a trailing newline)
+        for jail in ["ssh; ls", "jail name", "jail/path", "", "sshd\n"]:
             resp = client.post(
                 "/api/v1/unban",
                 json={"ip": "1.2.3.4", "jail": jail},

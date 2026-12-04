@@ -18,9 +18,18 @@ from banhammer.db import EventDB
 
 logger = logging.getLogger("banhammer")
 
-JAIL_RE = re.compile(r"^[a-zA-Z0-9_-]+$")
+# fullmatch, not match with "$": "$" also matches before a trailing newline, so
+# "sshd\n" would pass.
+JAIL_RE = re.compile(r"[a-zA-Z0-9_-]+")
 
 security = HTTPBearer()
+
+
+def _key_matches(candidate: str, api_key: str) -> bool:
+    """Constant-time comparison. Compares bytes: compare_digest raises TypeError for a
+    str with non-ASCII characters, which a client can send in a header, and that would
+    turn a wrong key into a 500."""
+    return hmac.compare_digest(candidate.encode("utf-8"), api_key.encode("utf-8"))
 
 
 def _get_version() -> str:
@@ -58,7 +67,7 @@ class BulkUnbanEntry(BaseModel):
     @field_validator("jail")
     @classmethod
     def validate_jail(cls, v: str) -> str:
-        if not v or not JAIL_RE.match(v):
+        if not v or not JAIL_RE.fullmatch(v):
             raise ValueError("Invalid jail name format")
         return v
 
@@ -96,7 +105,7 @@ class UnbanRequest(BaseModel):
     @field_validator("jail")
     @classmethod
     def validate_jail(cls, v: str) -> str:
-        if not v or not JAIL_RE.match(v):
+        if not v or not JAIL_RE.fullmatch(v):
             raise ValueError("Invalid jail name format")
         return v
 
@@ -206,7 +215,7 @@ def create_app(
 
     def verify_api_key(credentials: HTTPAuthorizationCredentials = Depends(security)):
         # HIGH-3: Use constant-time comparison for API key
-        if not hmac.compare_digest(credentials.credentials, api_key):
+        if not _key_matches(credentials.credentials, api_key):
             raise HTTPException(status_code=401, detail="Invalid API key")
         return credentials
 
@@ -228,7 +237,7 @@ def create_app(
 
     @app.get(f"{prefix}/api/v1/status")
     async def status(_=Depends(verify_api_key)):
-        latest = db.get_latest_status()
+        latest = await asyncio.to_thread(db.get_latest_status)
         result = {
             "server_id": server_id,
             "version": _get_version(),
@@ -247,8 +256,8 @@ def create_app(
         offset: Annotated[int, Query(ge=0, le=10_000)] = 0,
         _=Depends(verify_api_key),
     ):
-        total = db.count_events()
-        event_list = db.get_events(limit=limit, offset=offset)
+        total = await asyncio.to_thread(db.count_events)
+        event_list = await asyncio.to_thread(db.get_events, limit=limit, offset=offset)
         return {
             "total": total,
             "limit": limit,
@@ -260,10 +269,10 @@ def create_app(
     async def stats(_=Depends(verify_api_key)):
         now = time.time()
         return {
-            "top_attackers": db.top_attackers(limit=10),
-            "bans_by_jail": db.bans_by_jail(),
-            "total_bans_24h": db.bans_since(now - 86400),
-            "total_bans_7d": db.bans_since(now - 7 * 86400),
+            "top_attackers": await asyncio.to_thread(db.top_attackers, limit=10),
+            "bans_by_jail": await asyncio.to_thread(db.bans_by_jail),
+            "total_bans_24h": await asyncio.to_thread(db.bans_since, now - 86400),
+            "total_bans_7d": await asyncio.to_thread(db.bans_since, now - 7 * 86400),
         }
 
     @app.get(f"{prefix}/api/v1/whitelist")
@@ -273,7 +282,7 @@ def create_app(
 
     @app.post(f"{prefix}/api/v1/whitelist")
     async def whitelist_add_endpoint(req: WhitelistRequest, _=Depends(verify_api_key)):
-        db.whitelist_add(req.ip)
+        await asyncio.to_thread(db.whitelist_add, req.ip)
         if poller:
             def _apply_whitelist_add(ip, poller_ref):
                 try:
@@ -314,7 +323,7 @@ def create_app(
             ipaddress.ip_address(ip)
         except ValueError:
             raise HTTPException(status_code=422, detail="Invalid IP address format")
-        removed = db.whitelist_remove(ip)
+        removed = await asyncio.to_thread(db.whitelist_remove, ip)
         if not removed:
             raise HTTPException(status_code=404, detail="IP not in whitelist")
         if poller:
@@ -350,7 +359,7 @@ def create_app(
         period: Annotated[str, Query(pattern="^(24h|7d|30d)$")] = "24h",
         _=Depends(verify_api_key),
     ):
-        buckets = db.timeline_buckets(period=period)
+        buckets = await asyncio.to_thread(db.timeline_buckets, period=period)
         return {"period": period, "buckets": buckets}
 
     @app.post(f"{prefix}/api/v1/unban/bulk")
@@ -390,6 +399,12 @@ def create_app(
 
     @app.websocket(f"{prefix}/api/v1/ws")
     async def websocket_endpoint(websocket: WebSocket, token: str = ""):
+        # The HTTP middleware does not see WebSocket connections, so the rate limit is
+        # applied here, before the handshake. Without it the key could be guessed on
+        # this endpoint without any limit.
+        if not rate_limiter.check(_get_client_ip(websocket)):
+            await websocket.close(code=1008)
+            return
         await websocket.accept()
         # Prefer Authorization header over query parameter to avoid token in proxy logs
         auth_header = websocket.headers.get("authorization", "")
@@ -402,13 +417,14 @@ def create_app(
                     "WebSocket token via query parameter is deprecated and will be removed "
                     "in a future version — use Authorization: Bearer header instead"
                 )
-        if not effective_token or not hmac.compare_digest(effective_token, api_key):
+        if not effective_token or not _key_matches(effective_token, api_key):
             await websocket.close(code=4001, reason="Invalid token")
             return
         if ws_manager is None:
             await websocket.close(code=4002, reason="WebSocket not available")
             return
-        await ws_manager.connect(websocket)
+        if not await ws_manager.connect(websocket):
+            return
         try:
             while True:
                 data = await websocket.receive()

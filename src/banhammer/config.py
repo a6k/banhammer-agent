@@ -103,7 +103,7 @@ def load_config(path: str) -> dict:
         raise ValueError("api.api_key is too short (minimum 32 characters)")
 
     # LOW-3: Reject placeholder API keys
-    if re.match(r"^bh_x+$", key):
+    if re.fullmatch(r"bh_x+", key):
         raise ValueError("api.api_key is a placeholder — run 'banhammer-agent init' to generate a real key")
 
     # HIGH-4: TLS enforcement for any non-loopback bind address
@@ -162,11 +162,18 @@ def load_config(path: str) -> dict:
 
     # MED-2: Validate path_prefix format
     path_prefix = config.get("api", {}).get("path_prefix", "")
-    if path_prefix and not re.match(r"^(/[a-zA-Z0-9_-]+)+$", path_prefix):
+    if path_prefix and not re.fullmatch(r"(/[a-zA-Z0-9_-]+)+", path_prefix):
         raise ValueError(
             f"Invalid path_prefix: {path_prefix!r} — "
             "must match /segment format (e.g. /abc123)"
         )
+
+    # Switches must be real booleans: use_sudo = "false" is a non-empty string, which
+    # Python reads as true, and allow_http_fallback = "false" would switch the plaintext
+    # fallback on.
+    for section, key in (("fail2ban", "use_sudo"), ("geo", "allow_http_fallback")):
+        if key in config.get(section, {}) and not isinstance(config[section][key], bool):
+            raise ValueError(f"{section}.{key} must be true or false (without quotes)")
 
     # Validate numeric ranges
     poll_interval = config["agent"]["poll_interval"]
