@@ -94,6 +94,34 @@ Before updating an older install:
 The installed copy sits on a detached tag, so `git pull` does not update it, use the installer.
 `--ref v0.4.0` installs an older tag instead of the newest one.
 
+### Upgrading from 0.3.x to 0.4.x
+
+Use the same command as for any [update](#updating). What is specific to 0.3.x:
+
+- **sudo rules.** 0.3.x installs allow `fail2ban-client` through sudo with wildcard patterns such as
+  `set * unbanip *`. A wildcard also matches spaces, so those patterns can be turned into a Fail2Ban
+  action command that runs as root. One run of the installer replaces them with a rule for the sudo
+  wrapper, which accepts only the seven calls the agent makes. This is the reason to upgrade.
+- **A hand-patched `cli.py`.** Some 0.3.x installs carry a local edit of `src/banhammer/cli.py` (the
+  server-location fix for the HTTP geo fallback). It has been part of the repository since 0.4.0, so
+  discard the edit, otherwise the installer stops with "has local changes":
+  `git -C /opt/banhammer-agent checkout -- src/banhammer/cli.py`
+- **Location.** The installer manages `/opt/banhammer-agent`, `/etc/banhammer`, `/var/lib/banhammer` and
+  the service `banhammer-agent`. An install in another folder is not updated in place.
+- **Configuration and data stay.** The API key, the path prefix and the event history are kept, so the
+  server keeps its entry in the app.
+
+Check the result:
+
+```bash
+sudo cat /etc/sudoers.d/banhammer                    # one line, the wrapper
+sudo systemctl status banhammer-agent                # active
+curl -s -H "Authorization: Bearer YOUR_KEY" https://example.org/YOUR_PREFIX/api/v1/status
+```
+
+The status reports the new `version`. Both 0.4.0 and 0.4.1 are covered by one run, which installs the
+newest tag.
+
 ### Manual install
 
 ```bash
