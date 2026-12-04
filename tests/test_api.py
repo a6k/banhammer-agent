@@ -129,6 +129,15 @@ class TestEvents:
         data = resp.json()
         assert len(data["events"]) == 2
 
+    def test_whitelist_ipv6_normalized(self, client):
+        client.post("/api/v1/whitelist", json={"ip": "2001:0DB8:0:0:0:0:0:1"}, headers=auth_headers())
+        client.post("/api/v1/whitelist", json={"ip": "2001:db8::1"}, headers=auth_headers())
+        ips = client.get("/api/v1/whitelist", headers=auth_headers()).json()["ips"]
+        assert ips == ["2001:db8::1"]
+        resp = client.delete("/api/v1/whitelist/2001:0db8::0001", headers=auth_headers())
+        assert resp.status_code == 200
+        assert client.get("/api/v1/whitelist", headers=auth_headers()).json()["ips"] == []
+
     def test_events_since_id(self, client, db):
         for i in range(5):
             db.insert_event("ban", "sshd", f"1.2.3.{i}", f"2026-03-15T12:0{i}:00Z")

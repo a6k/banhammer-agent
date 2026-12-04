@@ -1,10 +1,19 @@
 import contextlib
+import ipaddress
 import json
 import os
 import sqlite3
 import threading
 import time
 from pathlib import Path
+
+
+def normalize_ip(ip: str) -> str:
+    """Canonical text form (IPv6 compressed, lower case), so one address has one spelling."""
+    try:
+        return ipaddress.ip_address(ip.strip()).compressed
+    except ValueError:
+        return ip
 
 
 class EventDB:
@@ -93,6 +102,17 @@ class EventDB:
                 for col, col_type in _ALLOWED_MIGRATION_COLS.items():
                     if col not in existing_cols:
                         conn.execute(f"ALTER TABLE ban_events ADD COLUMN {col} {col_type}")
+                # Migration: whitelist entries in canonical form (the oldest of duplicates stays)
+                for ip, created_at in conn.execute(
+                    "SELECT ip, created_at FROM whitelist ORDER BY created_at ASC"
+                ).fetchall():
+                    canonical = normalize_ip(ip)
+                    if canonical != ip:
+                        conn.execute("DELETE FROM whitelist WHERE ip = ?", (ip,))
+                        conn.execute(
+                            "INSERT OR IGNORE INTO whitelist (ip, created_at) VALUES (?, ?)",
+                            (canonical, created_at),
+                        )
 
     def _insert_with_timestamp(
         self,
@@ -350,14 +370,16 @@ class EventDB:
             with self._session() as conn:
                 conn.execute(
                     "INSERT OR IGNORE INTO whitelist (ip, created_at) VALUES (?, ?)",
-                    (ip, time.time()),
+                    (normalize_ip(ip), time.time()),
                 )
 
     def whitelist_remove(self, ip: str) -> bool:
         """Remove an IP from the whitelist. Returns True if it existed."""
         with self._lock:
             with self._session() as conn:
-                cursor = conn.execute("DELETE FROM whitelist WHERE ip = ?", (ip,))
+                cursor = conn.execute(
+                    "DELETE FROM whitelist WHERE ip = ?", (normalize_ip(ip),)
+                )
                 return cursor.rowcount > 0
 
     def whitelist_list(self) -> list[str]:
@@ -374,6 +396,6 @@ class EventDB:
         with self._lock:
             with self._session() as conn:
                 row = conn.execute(
-                    "SELECT 1 FROM whitelist WHERE ip = ?", (ip,)
+                    "SELECT 1 FROM whitelist WHERE ip = ?", (normalize_ip(ip),)
                 ).fetchone()
         return row is not None

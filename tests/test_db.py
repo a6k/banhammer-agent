@@ -279,3 +279,27 @@ def test_tailer_state_survives_reopening_the_database(tmp_path):
     from banhammer.db import EventDB
     EventDB(str(tmp_path / "x.db")).set_tailer_state({"log_path": "/l", "inode": 1, "position": 9, "fingerprint": b"z"})
     assert EventDB(str(tmp_path / "x.db")).get_tailer_state()["position"] == 9
+
+
+def test_whitelist_ipv6_spellings_are_one_entry(db):
+    db.whitelist_add("2001:0db8:0000:0000:0000:0000:0000:0001")
+    db.whitelist_add("2001:DB8::1")
+    assert db.whitelist_list() == ["2001:db8::1"]
+    assert db.whitelist_contains("2001:db8:0:0:0:0:0:1")
+    assert db.whitelist_remove("2001:0DB8::0001")
+    assert db.whitelist_list() == []
+
+
+def test_whitelist_migrates_old_spellings(tmp_path):
+    import sqlite3
+
+    path = str(tmp_path / "old.db")
+    EventDB(path)
+    conn = sqlite3.connect(path)
+    conn.execute("INSERT INTO whitelist VALUES ('2001:0db8::0001', 100.0)")
+    conn.execute("INSERT INTO whitelist VALUES ('2001:db8::1', 200.0)")
+    conn.execute("INSERT INTO whitelist VALUES ('1.2.3.4', 300.0)")
+    conn.commit()
+    conn.close()
+    db = EventDB(path)
+    assert sorted(db.whitelist_list()) == ["1.2.3.4", "2001:db8::1"]

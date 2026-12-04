@@ -83,10 +83,9 @@ class WhitelistRequest(BaseModel):
     @classmethod
     def validate_ip(cls, v: str) -> str:
         try:
-            ipaddress.ip_address(v)
+            return ipaddress.ip_address(v).compressed
         except ValueError:
             raise ValueError("Invalid IP address format")
-        return v
 
 
 class UnbanRequest(BaseModel):
@@ -325,7 +324,7 @@ def create_app(
     @app.delete(f"{prefix}/api/v1/whitelist/{{ip}}")
     async def whitelist_delete_endpoint(ip: str, _=Depends(verify_api_key)):
         try:
-            ipaddress.ip_address(ip)
+            ip = ipaddress.ip_address(ip).compressed
         except ValueError:
             raise HTTPException(status_code=422, detail="Invalid IP address format")
         removed = await asyncio.to_thread(db.whitelist_remove, ip)
