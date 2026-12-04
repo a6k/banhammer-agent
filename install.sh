@@ -17,6 +17,8 @@
 #   --vhost FILE       nginx file to edit instead of searching for the server block
 #   --server-id NAME   name shown in the app (default: hostname)
 #   --geo-fallback     allow the ip-api.com geo fallback (sends banned IPs unencrypted)
+#   --geolite2         also install geoip2 for a local GeoLite2 database (not hash-pinned)
+#   --require-pinned   abort unless every dependency can be installed from the hash-pinned lock file
 #   --ref REF          tag or branch to install (default: the highest version tag)
 #   --uninstall        remove the agent, keep its configuration and data
 #   --purge            with --uninstall: also remove configuration, data and the user
@@ -46,8 +48,10 @@ main() {
   local SUDOERS_FILE=/etc/sudoers.d/banhammer
   local NGINX_SNIPPET=/etc/nginx/snippets/banhammer.conf
   local PORT=8443
+  local WRAPPER=/usr/local/sbin/banhammer-f2b
 
   local DOMAIN="" WANT_NGINX=0 VHOST="" SERVER_ID="" GEO_FALLBACK=0 UNINSTALL=0 PURGE=0
+  local REQUIRE_PINNED=0 GEOLITE2=0
 
   say()  { printf '==> %s\n' "$*"; }
   warn() { printf 'warning: %s\n' "$*" >&2; }
@@ -64,6 +68,8 @@ BanHammer Agent installer. Run as root.
   --vhost FILE       nginx file to edit instead of searching for the server block
   --server-id NAME   name shown in the app (default: hostname)
   --geo-fallback     allow the ip-api.com geo fallback (sends banned IPs unencrypted)
+  --geolite2         also install geoip2 for a local GeoLite2 database (not hash-pinned)
+  --require-pinned   abort unless every dependency can be installed from the hash-pinned lock file
   --ref REF          tag or branch to install (default: the highest version tag)
   --uninstall        remove the agent, keep its configuration and data
   --purge            with --uninstall: also remove configuration, data and the user
@@ -81,6 +87,8 @@ EOF
       --vhost)        VHOST="${2:?--vhost needs a value}"; shift 2 ;;
       --server-id)    SERVER_ID="${2:?--server-id needs a value}"; shift 2 ;;
       --geo-fallback) GEO_FALLBACK=1; shift ;;
+      --geolite2)     GEOLITE2=1; shift ;;
+      --require-pinned) REQUIRE_PINNED=1; shift ;;
       --ref)          REF="${2:?--ref needs a value}"; shift 2 ;;
       --uninstall)    UNINSTALL=1; shift ;;
       --purge)        PURGE=1; shift ;;
@@ -233,7 +241,7 @@ PY
     rm -f "/etc/systemd/system/${SERVICE}.service"
     rm -rf "/etc/systemd/system/${SERVICE}.service.d"
     systemctl daemon-reload
-    rm -f "$SUDOERS_FILE"
+    rm -f "$SUDOERS_FILE" "$WRAPPER"
     rm -rf "$APP_DIR"
     # The vhost may still include the snippet, so it stays, but without a location block.
     if [ -f "$NGINX_SNIPPET" ]; then
@@ -309,17 +317,24 @@ PY
 
   say "Setting up the Python environment"
   [ -x "$APP_DIR/.venv/bin/python" ] || python3 -m venv "$APP_DIR/.venv"
-  local PIP="$APP_DIR/.venv/bin/pip"
-  # The hash-pinned lock file was compiled with Python 3.13, other versions fall back
-  # to the unpinned dependencies from pyproject.toml.
-  if python3 -c 'import sys; sys.exit(0 if sys.version_info[:2] == (3, 13) else 1)' \
-     && "$PIP" install --quiet --require-hashes -r "$APP_DIR/requirements.lock" 2>/dev/null; then
+  local PIP="$APP_DIR/.venv/bin/pip" PYMM
+  PYMM="$(python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])')"
+  # The hash-pinned lock file was compiled with Python 3.13. There it is mandatory: if
+  # the hashes do not match, something is wrong, and installing unpinned packages instead
+  # would defeat the point. Other Python versions are not covered by the lock file.
+  if [ "$PYMM" = "3.13" ]; then
+    "$PIP" install --quiet --require-hashes -r "$APP_DIR/requirements.lock" \
+      || die "installing the hash-pinned dependencies failed, see the pip error above"
     "$PIP" install --quiet --no-deps -e "$APP_DIR"
   else
-    warn "installing unpinned dependencies"
+    [ "$REQUIRE_PINNED" -eq 0 ] || die "--require-pinned needs Python 3.13, found $PYMM"
+    warn "Python $PYMM is not covered by requirements.lock, installing unpinned dependencies"
     "$PIP" install --quiet -e "$APP_DIR"
   fi
-  "$PIP" install --quiet 'geoip2>=4.8' || warn "geoip2 not installed, GeoLite2 lookups are unavailable"
+  if [ "$GEOLITE2" -eq 1 ]; then
+    warn "installing geoip2, which is not hash-pinned"
+    "$PIP" install --quiet 'geoip2>=4.8'
+  fi
   local VERSION
   VERSION="$("$APP_DIR/.venv/bin/python" -c 'from banhammer import __version__; print(__version__)')"
 
@@ -333,40 +348,93 @@ PY
   # adm can read /var/log/fail2ban.log and the journal on Debian and Ubuntu.
   usermod -aG adm "$SVC_USER"
 
+  # ------------------------------------------------------------- sudo wrapper
+  #
+  # sudo may run exactly one program as root: a wrapper that accepts the seven calls the
+  # agent makes and nothing else. Patterns like "set * unbanip *" would let a compromised
+  # agent set a fail2ban action command, which fail2ban then runs as root.
+
+  say "Installing the sudo wrapper"
+  local PY3 wtmp
+  PY3="$(command -v python3)"
+  wtmp="$(mktemp)"
+  sed -e "1s|.*|#!${PY3} -I|" -e "s|@FAIL2BAN_CLIENT@|${F2B}|" "$APP_DIR/scripts/banhammer-f2b" > "$wtmp"
+  install -m 0755 -o root -g root "$wtmp" "$WRAPPER"
+  rm -f "$wtmp"
+
   # ------------------------------------------------------------------- config
 
-  if [ -f "$CONF_DIR/config.toml" ]; then
+  # Lock the folder first. Once it belongs to root, the service user can no longer put a
+  # symbolic link where a file is expected, so nothing below can be tricked into following one.
+  [ ! -L "$CONF_DIR" ] || die "$CONF_DIR is a symbolic link"
+  install -d -o root -g "$SVC_USER" -m 0750 "$CONF_DIR"
+  [ ! -L "$DATA_DIR" ] || die "$DATA_DIR is a symbolic link"
+  install -d -o "$SVC_USER" -g "$SVC_USER" -m 0750 "$DATA_DIR"
+
+  if [ -e "$CONF_DIR/config.toml" ] || [ -L "$CONF_DIR/config.toml" ]; then
+    { [ -f "$CONF_DIR/config.toml" ] && [ ! -L "$CONF_DIR/config.toml" ]; } \
+      || die "$CONF_DIR/config.toml is not a regular file"
     say "Keeping the existing configuration"
     if [ -n "${BANHAMMER_API_KEY:-}${BANHAMMER_PATH_PREFIX:-}" ]; then
       warn "BANHAMMER_API_KEY / BANHAMMER_PATH_PREFIX ignored, a configuration already exists"
     fi
   else
     say "Writing the configuration"
-    local init_args=(--use-sudo --fail2ban-client "$F2B")
+    local init_args=(--use-sudo --fail2ban-client "$WRAPPER")
     [ -z "$SERVER_ID" ] || init_args+=(--server-id "$SERVER_ID")
     [ "$GEO_FALLBACK" -eq 0 ] || init_args+=(--allow-http-fallback)
     "$APP_DIR/.venv/bin/banhammer-agent" init "${init_args[@]}" >/dev/null
   fi
-  install -d -o "$SVC_USER" -g "$SVC_USER" -m 0750 "$CONF_DIR" "$DATA_DIR"
-  chown "$SVC_USER:$SVC_USER" "$CONF_DIR/config.toml"
-  chmod 0600 "$CONF_DIR/config.toml"
-  chown -R "$SVC_USER:$SVC_USER" "$DATA_DIR"
+
+  # An older configuration calls fail2ban-client directly. Point it at the wrapper, since the
+  # sudoers rule below only covers the wrapper.
+  python3 - "$CONF_DIR/config.toml" "$WRAPPER" <<'PYEOF'
+import os, re, sys, tempfile
+
+path, wrapper = sys.argv[1], sys.argv[2]
+lines = open(path, encoding="utf-8").read().split("\n")
+
+
+def section_bounds(name):
+    start = next((i for i, l in enumerate(lines) if l.strip() == f"[{name}]"), None)
+    if start is None:
+        return None, None
+    end = next((i for i in range(start + 1, len(lines)) if lines[i].lstrip().startswith("[")), len(lines))
+    return start, end
+
+
+def set_key(section, key, value):
+    start, end = section_bounds(section)
+    if start is None:
+        lines.extend(["", f"[{section}]", f"{key} = {value}"])
+        return
+    for i in range(start + 1, end):
+        if re.match(rf"\s*{re.escape(key)}\s*=", lines[i]):
+            lines[i] = f"{key} = {value}"
+            return
+    lines.insert(start + 1, f"{key} = {value}")
+
+
+set_key("fail2ban", "client_path", f'"{wrapper}"')
+set_key("fail2ban", "use_sudo", "true")
+
+fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path))
+with os.fdopen(fd, "w", encoding="utf-8") as f:
+    f.write("\n".join(lines))
+os.replace(tmp, path)
+PYEOF
+  # Root owns it, the service may read it and cannot replace it.
+  chown root:"$SVC_USER" "$CONF_DIR/config.toml"
+  chmod 0640 "$CONF_DIR/config.toml"
+  chown -hR "$SVC_USER:$SVC_USER" "$DATA_DIR"
 
   # ------------------------------------------------------------------- sudoers
 
-  say "Allowing the agent to call fail2ban-client"
+  say "Allowing the agent to run the wrapper"
   local tmp
   tmp="$(mktemp)"
-  cat > "$tmp" <<EOF
-${SVC_USER} ALL=(root) NOPASSWD: ${F2B} status
-${SVC_USER} ALL=(root) NOPASSWD: ${F2B} status *
-${SVC_USER} ALL=(root) NOPASSWD: ${F2B} set * unbanip *
-${SVC_USER} ALL=(root) NOPASSWD: ${F2B} set * addignoreip *
-${SVC_USER} ALL=(root) NOPASSWD: ${F2B} set * delignoreip *
-${SVC_USER} ALL=(root) NOPASSWD: ${F2B} get * logpath
-${SVC_USER} ALL=(root) NOPASSWD: ${F2B} get * journalmatch
-EOF
-  if ! visudo -cf "$tmp" >/dev/null 2>&1; then rm -f "$tmp"; die "generated sudoers rules are invalid"; fi
+  printf '%s ALL=(root) NOPASSWD: %s\n' "$SVC_USER" "$WRAPPER" > "$tmp"
+  if ! visudo -cf "$tmp" >/dev/null 2>&1; then rm -f "$tmp"; die "generated sudoers rule is invalid"; fi
   install -m 0440 -o root -g root "$tmp" "$SUDOERS_FILE"
   rm -f "$tmp"
 
@@ -414,6 +482,17 @@ EOF
     sleep 1
   done
   [ "$ok" -eq 1 ] || { journalctl -u "$SERVICE" --no-pager -n 15 >&2 || true; die "the agent did not start"; }
+
+  # What sudo allows the service user, checked as that user: the wrapper must work for the
+  # calls the agent makes and must refuse everything else.
+  sudo -u "$SVC_USER" sudo -n "$WRAPPER" status >/dev/null 2>&1 \
+    || die "the service user cannot run fail2ban-client through the wrapper"
+  if sudo -u "$SVC_USER" sudo -n "$WRAPPER" reload >/dev/null 2>&1; then
+    die "the wrapper accepted a call it must refuse"
+  fi
+  if sudo -u "$SVC_USER" sudo -n "$F2B" status >/dev/null 2>&1; then
+    die "the service user can run fail2ban-client directly through sudo"
+  fi
 
   # The first status snapshot proves that fail2ban-client works through sudo.
   local snap=0

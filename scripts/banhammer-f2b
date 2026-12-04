@@ -1,0 +1,67 @@
+#!/usr/bin/python3 -I
+"""Allow-list in front of fail2ban-client.
+
+This is the only program sudo lets the BanHammer agent run as root. It accepts exactly
+the seven calls the agent makes and nothing else:
+
+    status
+    status JAIL
+    get JAIL logpath
+    get JAIL journalmatch
+    set JAIL unbanip IP
+    set JAIL addignoreip IP
+    set JAIL delignoreip IP
+
+sudoers patterns such as "set * unbanip *" are not a substitute: a "*" also matches
+spaces, so "set sshd action x actionban <command> unbanip y" would match, and that sets
+a command fail2ban later runs as root. Here every argument is checked on its own.
+
+install.sh copies this file to /usr/local/sbin/banhammer-f2b (root-owned, not writable
+by the service user) and replaces the placeholder below with the real client path.
+"""
+import ipaddress
+import os
+import re
+import sys
+
+FAIL2BAN_CLIENT = "@FAIL2BAN_CLIENT@"
+
+# A jail name must not start with "-", or fail2ban-client would read it as an option.
+_JAIL = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_-]{0,63}", re.ASCII)
+
+
+def _jail(value: str) -> bool:
+    return _JAIL.fullmatch(value) is not None
+
+
+def _ip(value: str) -> bool:
+    try:
+        ipaddress.ip_address(value)
+    except ValueError:
+        return False
+    return True
+
+
+def allowed(argv: list) -> bool:
+    n = len(argv)
+    if argv == ["status"]:
+        return True
+    if n == 2 and argv[0] == "status":
+        return _jail(argv[1])
+    if n == 3 and argv[0] == "get" and argv[2] in ("logpath", "journalmatch"):
+        return _jail(argv[1])
+    if n == 4 and argv[0] == "set" and argv[2] in ("unbanip", "addignoreip", "delignoreip"):
+        return _jail(argv[1]) and _ip(argv[3])
+    return False
+
+
+def main() -> None:
+    argv = sys.argv[1:]
+    if not allowed(argv):
+        print("banhammer-f2b: this call is not allowed", file=sys.stderr)
+        sys.exit(126)
+    os.execv(FAIL2BAN_CLIENT, [FAIL2BAN_CLIENT, *argv])
+
+
+if __name__ == "__main__":
+    main()

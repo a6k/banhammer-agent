@@ -17,70 +17,88 @@ Lightweight server agent that monitors Fail2Ban activity and serves a local REST
 
 ## Quick Start
 
-### 1. Install
+### Automatic install (Debian, Ubuntu)
+
+One command installs the agent, the service and the sudo rules, connects it to nginx and
+prints what the app needs. It needs root, Fail2Ban, and an nginx server block that already
+serves your domain over HTTPS with a valid certificate. The app rejects self-signed
+certificates, so the agent always sits behind a reverse proxy.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/a6k/banhammer-agent/main/install.sh \
+  | sudo bash -s -- --domain example.org --nginx
+```
+
+At the end it prints a URL and an API key. In the BanHammer app open Settings, Server, **+**,
+and enter both. Running the command again updates the agent and keeps its configuration.
+
+| Option | |
+|---|---|
+| `--domain NAME` | domain the agent is reachable under |
+| `--nginx` | add the agent to the nginx server block of `--domain` (backup, `nginx -t`, rollback on failure) |
+| `--server-id NAME` | name shown in the app (default: hostname) |
+| `--geo-fallback` | allow the ip-api.com geo fallback (sends banned IPs unencrypted) |
+| `--geolite2` | also install `geoip2` for a local GeoLite2 database (not hash-pinned) |
+| `--require-pinned` | abort unless every dependency installs from the hash-pinned lock file |
+| `--ref REF` | tag or branch to install (default: the highest version tag) |
+| `--uninstall` | remove the agent, keep configuration and data; with `--purge` remove those too |
+
+`BANHAMMER_API_KEY` and `BANHAMMER_PATH_PREFIX` reuse existing credentials on a new install.
+`sudo` drops the environment: `sudo env BANHAMMER_API_KEY=... bash -s -- ...`.
+
+Without `--nginx` the agent listens on `127.0.0.1:8443` only. Add the location block from
+`/etc/nginx/snippets/banhammer.conf` to your proxy yourself, or see [Deployment](#deployment).
+
+Show the values again at any time: `sudo banhammer-agent show-key --domain example.org`.
+
+**Python 3.13** installs every dependency from the hash-pinned `requirements.lock`. On other
+Python versions the installer warns and uses the unpinned dependencies from `pyproject.toml`.
+The build backend (setuptools) is fetched from PyPI without a hash in both cases.
+
+### Manual install
 
 ```bash
 git clone https://github.com/a6k/banhammer-agent.git
 cd banhammer-agent
 pip install -e .
-
-# Optional: GeoIP support (recommended)
-pip install -e ".[geo]"
+sudo banhammer-agent init --use-sudo --fail2ban-client /usr/local/sbin/banhammer-f2b
 ```
 
-### 2. Initialize
+`init` generates an API key and a random path prefix and writes `/etc/banhammer/config.toml`.
+Show them with `sudo banhammer-agent show-key`.
+
+Create the service user and the sudo wrapper:
 
 ```bash
-sudo banhammer-agent init
+sudo useradd -r -s /usr/sbin/nologin -d /var/lib/banhammer banhammer
+sudo usermod -aG adm banhammer          # read access to /var/log/fail2ban.log
+sudo chown -R banhammer:banhammer /var/lib/banhammer
+sudo chown root:banhammer /etc/banhammer && sudo chmod 750 /etc/banhammer
+sudo chown root:banhammer /etc/banhammer/config.toml && sudo chmod 640 /etc/banhammer/config.toml
+
+# The wrapper is the only thing sudo may run. It accepts the seven calls the agent makes
+# (status, status JAIL, get JAIL logpath|journalmatch, set JAIL unbanip|addignoreip|delignoreip IP)
+# and refuses everything else. Patterns like "set * unbanip *" are not safe, see scripts/banhammer-f2b.
+sudo sed -e '1s|.*|#!'"$(command -v python3)"' -I|' -e 's|@FAIL2BAN_CLIENT@|/usr/bin/fail2ban-client|' \
+    scripts/banhammer-f2b | sudo tee /usr/local/sbin/banhammer-f2b >/dev/null
+sudo chown root:root /usr/local/sbin/banhammer-f2b && sudo chmod 755 /usr/local/sbin/banhammer-f2b
+echo 'banhammer ALL=(root) NOPASSWD: /usr/local/sbin/banhammer-f2b' | sudo tee /etc/sudoers.d/banhammer
+sudo chmod 440 /etc/sudoers.d/banhammer && sudo visudo -cf /etc/sudoers.d/banhammer
 ```
 
-This generates an API key, a random path prefix, and creates `/etc/banhammer/config.toml`. **Save the API key and path prefix** — you'll need both in the BanHammer app.
-
-### 3. Set up dedicated user (recommended)
-
-```bash
-sudo useradd -r -s /sbin/nologin banhammer
-sudo chown -R banhammer:banhammer /var/lib/banhammer /etc/banhammer
-sudo usermod -aG adm banhammer  # Read access to /var/log/fail2ban.log
-
-# Sudo rules for fail2ban-client
-sudo tee /etc/sudoers.d/banhammer << 'EOF'
-banhammer ALL=(root) NOPASSWD: /usr/bin/fail2ban-client status
-banhammer ALL=(root) NOPASSWD: /usr/bin/fail2ban-client status *
-banhammer ALL=(root) NOPASSWD: /usr/bin/fail2ban-client set * unbanip *
-banhammer ALL=(root) NOPASSWD: /usr/bin/fail2ban-client set * addignoreip *
-banhammer ALL=(root) NOPASSWD: /usr/bin/fail2ban-client set * delignoreip *
-banhammer ALL=(root) NOPASSWD: /usr/bin/fail2ban-client get * logpath
-banhammer ALL=(root) NOPASSWD: /usr/bin/fail2ban-client get * journalmatch
-EOF
-sudo chmod 440 /etc/sudoers.d/banhammer
-```
-
-Then enable sudo in the config:
-
-```toml
-[fail2ban]
-use_sudo = true
-```
-
-### 4. Run
-
-Install as a systemd service (recommended):
+Install it as a systemd service:
 
 ```bash
 sudo cp systemd/banhammer-agent.service /etc/systemd/system/
 sudo systemctl enable --now banhammer-agent
 ```
 
-Or run directly for testing (as root):
+Or run it directly for testing (as root): `sudo banhammer-agent run`.
 
-```bash
-sudo banhammer-agent run
-```
+### Connect the app
 
-### 5. Connect the app
-
-Open the BanHammer app (macOS or iOS), add your server with the URL (including path prefix) and API key from step 2. The app is available for macOS, iPhone, and iPad — all sharing the same SwiftUI codebase.
+Open the BanHammer app (macOS, iPhone or iPad), add your server with the URL (including the
+path prefix) and the API key.
 
 ## Features
 
