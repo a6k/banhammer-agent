@@ -110,6 +110,34 @@ Use the same command as for any [update](#updating). What is specific to 0.3.x:
   the service `banhammer-agent`. An install in another folder is not updated in place.
 - **Configuration and data stay.** The API key, the path prefix and the event history are kept, so the
   server keeps its entry in the app.
+- **A systemd drop-in for the capabilities.** If you repaired the frozen-status problem of 0.3.x with a
+  drop-in such as `banhammer-agent.service.d/10-sudo-caps.conf` (`CapabilityBoundingSet` with
+  `CAP_SETUID` and `CAP_SETGID`), the unit that the installer writes already contains both. The
+  drop-in does no harm and can be removed afterwards, then `systemctl daemon-reload`.
+- **Jail names.** The wrapper accepts jail names of letters, digits, `_` and `-` (up to 64 characters,
+  not starting with `-`). Names with a dot or a space are refused, the agent then cannot read or unban
+  that jail. Every other name, for example `nginx-scan`, `roundcube-auth` or `vaultwarden-admin`, works.
+
+Step by step, as run on a production mail and web server (nginx include already in place, so no
+`--nginx`):
+
+```bash
+# 1. back up
+B=/root/banhammer-backup-$(date +%Y%m%d); sudo mkdir -p "$B"
+sudo cp -a /etc/banhammer /etc/sudoers.d/banhammer /var/lib/banhammer "$B"/
+systemctl cat banhammer-agent | sudo tee "$B"/unit.txt >/dev/null
+
+# 2. look for local edits in the checkout, discard them if they are the old cli.py patch
+git -C /opt/banhammer-agent status --short --untracked-files=no
+sudo git -C /opt/banhammer-agent checkout -- src/banhammer/cli.py
+
+# 3. the switches must not have quotes
+grep -E 'use_sudo|allow_http_fallback' /etc/banhammer/config.toml
+
+# 4. update
+curl -fsSL https://raw.githubusercontent.com/a6k/banhammer-agent/main/install.sh \
+  | sudo bash -s -- --domain example.org
+```
 
 Check the result:
 
