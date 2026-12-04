@@ -138,10 +138,12 @@ class Agent:
             await asyncio.to_thread(check_and_update, db_path, license_key)
 
         # Resolve server location in a thread to avoid blocking the event loop.
-        # Only run if a GeoLite2 reader is actually loaded — avoids an outbound
-        # request to api.ipify.org when no geo backend is configured.
+        # Only run if a geo backend is available (a GeoLite2 reader, or the opt-in
+        # HTTP fallback) — avoids an outbound request to api.ipify.org when none is
+        # configured. Without this the map has no server marker on hosts that use
+        # the fallback.
         server_location = None
-        if self.geo and self.geo._reader is not None:
+        if self.geo and (self.geo._reader is not None or self.geo._allow_http_fallback):
             server_location = await asyncio.to_thread(resolve_server_location, self.geo)
 
         # Create FastAPI app
