@@ -129,6 +129,20 @@ class TestEvents:
         data = resp.json()
         assert len(data["events"]) == 2
 
+    def test_events_since_id(self, client, db):
+        for i in range(5):
+            db.insert_event("ban", "sshd", f"1.2.3.{i}", f"2026-03-15T12:0{i}:00Z")
+        first = client.get("/api/v1/events?limit=50", headers=auth_headers()).json()["events"]
+        cutoff = sorted(e["id"] for e in first)[2]
+        data = client.get(f"/api/v1/events?since_id={cutoff}", headers=auth_headers()).json()
+        assert data["total"] == 2
+        assert all(e["id"] > cutoff for e in data["events"])
+        assert [e["id"] for e in data["events"]] == sorted((e["id"] for e in data["events"]), reverse=True)
+
+    def test_events_since_id_rejects_negative(self, client):
+        resp = client.get("/api/v1/events?since_id=-1", headers=auth_headers())
+        assert resp.status_code == 422
+
     def test_events_default_pagination(self, client, db):
         db.insert_event("ban", "sshd", "1.2.3.4", "2026-03-15T12:00:00Z")
         resp = client.get("/api/v1/events", headers=auth_headers())

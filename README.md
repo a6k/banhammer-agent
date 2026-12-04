@@ -217,7 +217,7 @@ The agent serves a REST API on port 8443 (configurable). All endpoints are prefi
 |--------|----------|------|-------------|
 | GET | `/{prefix}/api/v1/health` | No | Status check |
 | GET | `/{prefix}/api/v1/status` | API-Key | Jail status, active bans, IPs, capabilities |
-| GET | `/{prefix}/api/v1/events` | API-Key | Ban/unban events with geo data (paginated) |
+| GET | `/{prefix}/api/v1/events` | API-Key | Ban/unban events with geo data (paginated; `since_id=N` returns only events stored after id N) |
 | GET | `/{prefix}/api/v1/stats` | API-Key | Top attackers (with first/last seen), bans by jail |
 | GET | `/{prefix}/api/v1/stats/timeline` | API-Key | Hourly ban buckets (24h/7d/30d) |
 | GET | `/{prefix}/api/v1/stats/countries` | API-Key | Ban counts aggregated by country |

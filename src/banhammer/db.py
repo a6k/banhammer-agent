@@ -174,14 +174,15 @@ class EventDB:
                     (state["log_path"], state["inode"], state["position"], state["fingerprint"]),
                 )
 
-    def get_events(self, limit: int = 50, offset: int = 0) -> list[dict]:
+    def get_events(self, limit: int = 50, offset: int = 0, since_id: int = 0) -> list[dict]:
+        """Newest first. With since_id only events with a larger id (inserted later)."""
         with self._lock:
             with self._session() as conn:
                 rows = conn.execute(
                     "SELECT id, type, jail, ip, timestamp, lat, lon, country_code, country_name, city "
-                    "FROM ban_events "
+                    "FROM ban_events WHERE id > ? "
                     "ORDER BY id DESC LIMIT ? OFFSET ?",
-                    (limit, offset),
+                    (since_id, limit, offset),
                 ).fetchall()
         return [
             {
@@ -228,10 +229,12 @@ class EventDB:
                     (lat, lon, country_code, country_name, city, event_id),
                 )
 
-    def count_events(self) -> int:
+    def count_events(self, since_id: int = 0) -> int:
         with self._lock:
             with self._session() as conn:
-                return conn.execute("SELECT COUNT(*) FROM ban_events").fetchone()[0]
+                return conn.execute(
+                    "SELECT COUNT(*) FROM ban_events WHERE id > ?", (since_id,)
+                ).fetchone()[0]
 
     def top_attackers(self, limit: int = 10) -> list[dict]:
         with self._lock:

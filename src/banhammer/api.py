@@ -254,10 +254,13 @@ def create_app(
     async def events(
         limit: Annotated[int, Query(ge=1, le=500)] = 50,
         offset: Annotated[int, Query(ge=0, le=10_000)] = 0,
+        since_id: Annotated[int, Query(ge=0)] = 0,
         _=Depends(verify_api_key),
     ):
-        total = await asyncio.to_thread(db.count_events)
-        event_list = await asyncio.to_thread(db.get_events, limit=limit, offset=offset)
+        total = await asyncio.to_thread(db.count_events, since_id)
+        event_list = await asyncio.to_thread(
+            db.get_events, limit=limit, offset=offset, since_id=since_id
+        )
         return {
             "total": total,
             "limit": limit,
