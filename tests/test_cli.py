@@ -250,3 +250,15 @@ def test_logging_hides_httpx_urls_and_tokens():
         f.filter(record)
     assert "bh_secret123" not in record.getMessage()
     assert "token=***&x=1" in record.getMessage()
+
+
+def test_status_does_not_create_a_missing_database(tmp_path, capsys):
+    from banhammer.cli import cmd_status
+    cfg = tmp_path / "config.toml"
+    cfg.write_text(
+        '[api]\napi_key = "bh_testapikey1234567890abcdef1234"\n'
+        f'[storage]\ndb_path = "{tmp_path}/none.db"\n'
+    )
+    cmd_status(argparse.Namespace(config=str(cfg)))
+    assert not (tmp_path / "none.db").exists()
+    assert "No database yet" in capsys.readouterr().out

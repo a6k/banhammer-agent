@@ -386,6 +386,11 @@ def cmd_show_key(args):
 
 def cmd_status(args):
     config = load_config(args.config)
+    if not os.path.exists(config["storage"]["db_path"]):
+        # Opening it would create it, and run as root that leaves a database the
+        # service user cannot write.
+        print(f"No database yet at {config['storage']['db_path']}. Start the agent first.")
+        return
     db = EventDB(config["storage"]["db_path"])
 
     event_count = db.count_events()
