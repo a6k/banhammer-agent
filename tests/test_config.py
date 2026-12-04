@@ -129,3 +129,39 @@ def test_old_backend_section_ignored_with_warning(tmp_path, caplog):
         config = load_config(str(config_file))
     assert "backend" in caplog.text.lower() or "ignored" in caplog.text.lower()
     assert config["api"]["api_key"] == "bh_testapikey1234567890abcdef1234"
+
+
+# --- Rechte der Konfigurationsdatei ---
+
+import os
+import stat as _stat
+from types import SimpleNamespace
+
+from banhammer.config import config_permission_problem
+
+
+def _st(mode, gid=None):
+    return SimpleNamespace(st_mode=_stat.S_IFREG | mode, st_gid=os.getegid() if gid is None else gid)
+
+
+def test_private_file_is_fine():
+    assert config_permission_problem(_st(0o600)) is None
+
+
+def test_group_readable_by_the_process_group_is_fine():
+    assert config_permission_problem(_st(0o640)) is None
+
+
+@pytest.mark.parametrize("mode", [0o644, 0o604, 0o606, 0o666, 0o755])
+def test_reachable_by_others_is_flagged(mode):
+    assert "others" in config_permission_problem(_st(mode))
+
+
+def test_writable_by_group_is_flagged():
+    assert "writable by its group" in config_permission_problem(_st(0o660))
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root skips the group test")
+def test_readable_by_a_foreign_group_is_flagged():
+    foreign = os.getegid() + 12345
+    assert "group other than" in config_permission_problem(_st(0o640, gid=foreign))

@@ -32,6 +32,23 @@ DEFAULTS = {
 }
 
 
+def config_permission_problem(file_stat) -> "str | None":
+    """Why a config file holding the API key is too open, or None if it is fine.
+
+    The key must not be reachable by other users. Readable by the file's group is fine
+    when that group is the one the process runs as: the installer makes the file
+    root:banhammer 0640, so the service can read it and cannot replace it, and the group is
+    the service user's own private group. Root skips the group test, it reads everything."""
+    mode = file_stat.st_mode
+    if mode & (stat.S_IROTH | stat.S_IWOTH):
+        return "readable or writable by others"
+    if mode & stat.S_IWGRP:
+        return "writable by its group"
+    if mode & stat.S_IRGRP and os.geteuid() != 0 and file_stat.st_gid != os.getegid():
+        return "readable by a group other than the one this process runs as"
+    return None
+
+
 def _is_loopback(bind: str) -> bool:
     """Check whether *bind* is a loopback address."""
     try:
@@ -126,9 +143,9 @@ def load_config(path: str) -> dict:
 
     # CRIT-1: Verify config file permissions (warn if too open)
     try:
-        file_stat = os.stat(path)
-        if file_stat.st_mode & (stat.S_IRGRP | stat.S_IROTH):
-            logger.warning("Config file %s is readable by group/others — consider chmod 600", path)
+        problem = config_permission_problem(os.stat(path))
+        if problem:
+            logger.warning("Config file %s is %s — consider root:<service group> and chmod 640", path, problem)
     except OSError:
         pass
 
