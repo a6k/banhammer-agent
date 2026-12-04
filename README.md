@@ -123,8 +123,10 @@ Step by step, as run on a production mail and web server (nginx include already 
 
 ```bash
 # 1. back up
-B=/root/banhammer-backup-$(date +%Y%m%d); sudo mkdir -p "$B"
-sudo cp -a /etc/banhammer /etc/sudoers.d/banhammer /var/lib/banhammer "$B"/
+B=/root/banhammer-backup-$(date +%Y%m%d-%H%M); sudo mkdir -p "$B"
+sudo cp -a /etc/banhammer "$B"/etc-banhammer
+sudo cp -a /etc/sudoers.d/banhammer "$B"/sudoers-banhammer
+sudo cp -a /var/lib/banhammer "$B"/var-lib-banhammer
 systemctl cat banhammer-agent | sudo tee "$B"/unit.txt >/dev/null
 
 # 2. look for local edits in the checkout, discard them if they are the old cli.py patch
