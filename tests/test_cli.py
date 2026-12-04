@@ -1,3 +1,4 @@
+import argparse
 import asyncio
 import secrets
 import textwrap
@@ -8,7 +9,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from banhammer.cli import Agent, cmd_init
+from banhammer.cli import Agent, cmd_init, cmd_show_key
 
 
 def _make_config(tmp_path):
@@ -70,8 +71,7 @@ def test_cmd_init_generates_api_key(tmp_path, monkeypatch):
     monkeypatch.setattr("banhammer.cli.CONFIG_DIR", config_dir)
     monkeypatch.setattr("banhammer.cli.DATA_DIR", data_dir)
 
-    args = MagicMock()
-    cmd_init(args)
+    cmd_init(argparse.Namespace())
 
     config_file = config_dir / "config.toml"
     assert config_file.exists()
@@ -81,3 +81,120 @@ def test_cmd_init_generates_api_key(tmp_path, monkeypatch):
     assert "bh_" in content
     # Should NOT have [backend]
     assert "[backend]" not in content
+
+
+# --- init mit vorgegebenen Werten, show-key ---
+
+@pytest.fixture
+def dirs(tmp_path, monkeypatch):
+    monkeypatch.setattr("banhammer.cli.CONFIG_DIR", tmp_path / "etc")
+    monkeypatch.setattr("banhammer.cli.DATA_DIR", tmp_path / "data")
+    monkeypatch.delenv("BANHAMMER_API_KEY", raising=False)
+    monkeypatch.delenv("BANHAMMER_PATH_PREFIX", raising=False)
+    monkeypatch.delenv("BANHAMMER_SERVER_ID", raising=False)
+    return tmp_path / "etc"
+
+
+def test_cmd_init_takes_credentials_from_environment(dirs, monkeypatch):
+    monkeypatch.setenv("BANHAMMER_API_KEY", "bh_" + "a1" * 16)
+    monkeypatch.setenv("BANHAMMER_PATH_PREFIX", "/488b13e5bb15")
+    cmd_init(argparse.Namespace())
+    content = (dirs / "config.toml").read_text()
+    assert 'api_key = "bh_' + "a1" * 16 + '"' in content
+    assert 'path_prefix = "/488b13e5bb15"' in content
+
+
+def test_cmd_init_accepts_prefix_without_slash(dirs, monkeypatch):
+    monkeypatch.setenv("BANHAMMER_PATH_PREFIX", "488b13e5bb15")
+    cmd_init(argparse.Namespace())
+    assert 'path_prefix = "/488b13e5bb15"' in (dirs / "config.toml").read_text()
+
+
+def test_cmd_init_options_set_sudo_fallback_and_server_id(dirs):
+    cmd_init(argparse.Namespace(use_sudo=True, allow_http_fallback=True, server_id="voodoo",
+                                fail2ban_client="/usr/local/bin/fail2ban-client"))
+    content = (dirs / "config.toml").read_text()
+    assert "use_sudo = true" in content
+    assert "[geo]\nallow_http_fallback = true" in content
+    assert 'server_id = "voodoo"' in content
+    assert 'client_path = "/usr/local/bin/fail2ban-client"' in content
+
+
+def test_cmd_init_defaults_leave_sudo_and_fallback_off(dirs):
+    cmd_init(argparse.Namespace())
+    content = (dirs / "config.toml").read_text()
+    assert "use_sudo" not in content
+    assert "allow_http_fallback" not in content
+
+
+def test_cmd_init_config_is_loadable(dirs):
+    from banhammer.config import load_config
+    cmd_init(argparse.Namespace(use_sudo=True, allow_http_fallback=True))
+    config = load_config(str(dirs / "config.toml"))
+    assert config["fail2ban"]["use_sudo"] is True
+    assert config["geo"]["allow_http_fallback"] is True
+
+
+@pytest.mark.parametrize("env,value", [
+    ("BANHAMMER_API_KEY", 'bh_abc"\n[evil]'),   # TOML-Einschleusung
+    ("BANHAMMER_API_KEY", "kein-praefix-1234567890"),
+    ("BANHAMMER_API_KEY", "bh_kurz"),
+    ("BANHAMMER_PATH_PREFIX", "/a b"),
+    ("BANHAMMER_PATH_PREFIX", "/../etc"),
+    ("BANHAMMER_PATH_PREFIX", "/abc"),            # zu kurz
+    ("BANHAMMER_SERVER_ID", 'x"\n[evil]'),
+])
+def test_cmd_init_rejects_invalid_values_and_writes_nothing(dirs, monkeypatch, env, value):
+    monkeypatch.setenv(env, value)
+    with pytest.raises(SystemExit) as exc:
+        cmd_init(argparse.Namespace())
+    assert exc.value.code == 2
+    assert not (dirs / "config.toml").exists()
+
+
+def test_cmd_init_keeps_existing_config(dirs):
+    cmd_init(argparse.Namespace())
+    first = (dirs / "config.toml").read_text()
+    cmd_init(argparse.Namespace())
+    assert (dirs / "config.toml").read_text() == first
+
+
+def test_cmd_init_config_file_is_private(dirs):
+    cmd_init(argparse.Namespace())
+    assert oct((dirs / "config.toml").stat().st_mode & 0o777) == "0o600"
+
+
+def test_show_key_prints_key_and_prefix(dirs, capsys):
+    cmd_init(argparse.Namespace())
+    capsys.readouterr()
+    cmd_show_key(argparse.Namespace(config=str(dirs / "config.toml"), domain=None, field=None))
+    out = capsys.readouterr().out
+    assert "bh_" in out and "Path prefix: /" in out
+
+
+def test_show_key_prints_full_url_for_domain(dirs, capsys):
+    cmd_init(argparse.Namespace())
+    capsys.readouterr()
+    cmd_show_key(argparse.Namespace(config=str(dirs / "config.toml"), domain="example.org", field=None))
+    assert "URL:      https://example.org/" in capsys.readouterr().out
+
+
+def test_show_key_field_prints_only_the_value(dirs, capsys):
+    cmd_init(argparse.Namespace())
+    capsys.readouterr()  # Ausgabe von init verwerfen
+    cmd_show_key(argparse.Namespace(config=str(dirs / "config.toml"), domain=None, field="path_prefix"))
+    out = capsys.readouterr().out.strip()
+    assert out.startswith("/") and "\n" not in out and "bh_" not in out
+
+
+def test_show_key_rejects_odd_domain(dirs):
+    cmd_init(argparse.Namespace())
+    with pytest.raises(SystemExit):
+        cmd_show_key(argparse.Namespace(config=str(dirs / "config.toml"), domain="a b;rm", field=None))
+
+
+def test_show_key_without_config_explains(dirs, capsys):
+    with pytest.raises(SystemExit) as exc:
+        cmd_show_key(argparse.Namespace(config=str(dirs / "gibt-es-nicht.toml"), domain=None, field=None))
+    assert exc.value.code == 1
+    assert "banhammer-agent init" in capsys.readouterr().err

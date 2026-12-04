@@ -2,6 +2,7 @@ import argparse
 import asyncio
 import logging
 import os
+import re
 import secrets
 import signal
 import socket
@@ -218,6 +219,32 @@ def cmd_run(args):
     agent.run()
 
 
+# Everything below is written into a TOML file, so every value is checked against a
+# strict pattern instead of being escaped.
+_API_KEY_RE = re.compile(r"^bh_[A-Za-z0-9]{16,64}$")
+_PREFIX_RE = re.compile(r"^/[A-Za-z0-9]{6,32}$")
+_SERVER_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+_PATH_RE = re.compile(r"^/[A-Za-z0-9._/-]{1,200}$")
+
+
+def _option(args, name: str, env: str):
+    """A value from the command line, else from the environment, else None.
+
+    Secrets are meant to arrive through the environment: a command line is visible to
+    every user in the process list."""
+    value = getattr(args, name, None)
+    if isinstance(value, str) and value:
+        return value
+    return os.environ.get(env) or None
+
+
+def _checked(value: str, pattern, what: str) -> str:
+    if not pattern.match(value):
+        print(f"Invalid {what}: {value!r}", file=sys.stderr)
+        sys.exit(2)
+    return value
+
+
 def cmd_init(args):
     config_dir = CONFIG_DIR
     config_file = config_dir / "config.toml"
@@ -227,33 +254,52 @@ def cmd_init(args):
         print(f"Config already exists: {config_file}")
         return
 
+    # Credentials can be supplied (BANHAMMER_API_KEY, BANHAMMER_PATH_PREFIX), so that a
+    # reinstall keeps the key the app already knows. Otherwise they are generated.
+    api_key = _option(args, "api_key", "BANHAMMER_API_KEY") or "bh_" + secrets.token_hex(16)
+    path_prefix = _option(args, "path_prefix", "BANHAMMER_PATH_PREFIX") or "/" + secrets.token_hex(6)
+    if not path_prefix.startswith("/"):
+        path_prefix = "/" + path_prefix
+    server_id = _option(args, "server_id", "BANHAMMER_SERVER_ID") or socket.gethostname()
+    client_path = getattr(args, "fail2ban_client", None) or "/usr/bin/fail2ban-client"
+    _checked(api_key, _API_KEY_RE, "API key (expected bh_ and 16-64 letters or digits)")
+    _checked(path_prefix, _PREFIX_RE, "path prefix (expected / and 6-32 letters or digits)")
+    _checked(server_id, _SERVER_ID_RE, "server id")
+    _checked(client_path, _PATH_RE, "fail2ban-client path")
+    use_sudo = bool(getattr(args, "use_sudo", False))
+    http_fallback = bool(getattr(args, "allow_http_fallback", False))
+
     config_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
 
-    api_key = "bh_" + secrets.token_hex(16)
-    path_prefix = "/" + secrets.token_hex(6)
-
-    config_content = textwrap.dedent(f"""\
-        [api]
-        bind = "127.0.0.1"
-        port = 8443
-        api_key = "{api_key}"
-        path_prefix = "{path_prefix}"
-        # tls_cert = "/etc/banhammer/cert.pem"
-        # tls_key = "/etc/banhammer/key.pem"
-
-        [agent]
-        server_id = "{socket.gethostname()}"
-        poll_interval = 60
-
-        [fail2ban]
-        log_path = "/var/log/fail2ban.log"
-        client_path = "/usr/bin/fail2ban-client"
-
-        [storage]
-        db_path = "/var/lib/banhammer/banhammer.db"
-        retention_days = 90
-    """)
+    lines = [
+        "[api]",
+        'bind = "127.0.0.1"',
+        "port = 8443",
+        f'api_key = "{api_key}"',
+        f'path_prefix = "{path_prefix}"',
+        '# tls_cert = "/etc/banhammer/cert.pem"',
+        '# tls_key = "/etc/banhammer/key.pem"',
+        "",
+        "[agent]",
+        f'server_id = "{server_id}"',
+        "poll_interval = 60",
+        "",
+        "[fail2ban]",
+        'log_path = "/var/log/fail2ban.log"',
+        f'client_path = "{client_path}"',
+    ]
+    if use_sudo:
+        lines.append("use_sudo = true")
+    lines += [
+        "",
+        "[storage]",
+        'db_path = "/var/lib/banhammer/banhammer.db"',
+        "retention_days = 90",
+    ]
+    if http_fallback:
+        lines += ["", "[geo]", "allow_http_fallback = true"]
+    config_content = "\n".join(lines) + "\n"
 
     # Write atomically: set permissions before content to avoid a window
     # where the file is world-readable (write_text uses umask-derived perms).
@@ -268,9 +314,39 @@ def cmd_init(args):
         raise
     print(f"Config written to {config_file}")
     print(f"Data directory: {data_dir}")
-    print(f"API key and path prefix written to {config_file} (readable only by root).")
-    print(f"Agent API will be available at https://your-server{path_prefix}/api/v1/health")
+    print(f"API key and path prefix written to {config_file} (readable only by its owner).")
+    print("Show them with: banhammer-agent show-key")
     print("Start the agent with: banhammer-agent run")
+
+
+def cmd_show_key(args):
+    """Print what the app needs: the path prefix, the API key and, given a domain, the URL."""
+    try:
+        config = load_config(args.config)
+    except PermissionError:
+        print(f"Cannot read {args.config}. Run this command with sudo.", file=sys.stderr)
+        sys.exit(1)
+    except FileNotFoundError:
+        print(f"No configuration at {args.config}. Run: banhammer-agent init", file=sys.stderr)
+        sys.exit(1)
+
+    api_key = config["api"]["api_key"]
+    path_prefix = config["api"].get("path_prefix", "")
+    field = getattr(args, "field", None)
+    if field == "api_key":
+        print(api_key)
+        return
+    if field == "path_prefix":
+        print(path_prefix)
+        return
+
+    domain = getattr(args, "domain", None)
+    if domain:
+        _checked(domain, re.compile(r"^[A-Za-z0-9.-]{1,253}$"), "domain")
+        print(f"URL:      https://{domain}{path_prefix}")
+    else:
+        print(f"Path prefix: {path_prefix}")
+    print(f"API key:  {api_key}")
 
 
 def cmd_status(args):
@@ -357,7 +433,17 @@ def main():
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     subparsers.add_parser("run", help="Start monitoring + API server")
-    subparsers.add_parser("init", help="Initialize configuration")
+    init_parser = subparsers.add_parser("init", help="Initialize configuration")
+    init_parser.add_argument("--server-id", help="Name of this server (default: hostname; env BANHAMMER_SERVER_ID)")
+    init_parser.add_argument("--use-sudo", action="store_true", help="Call fail2ban-client through sudo")
+    init_parser.add_argument("--allow-http-fallback", action="store_true",
+                             help="Allow the ip-api.com geo fallback (sends banned IPs unencrypted)")
+    init_parser.add_argument("--fail2ban-client", help="Path to fail2ban-client")
+    # The API key and the path prefix are read from BANHAMMER_API_KEY and
+    # BANHAMMER_PATH_PREFIX when set, and generated otherwise.
+    show_parser = subparsers.add_parser("show-key", help="Show the API key and path prefix the app needs")
+    show_parser.add_argument("--domain", help="Print the full URL for this domain")
+    show_parser.add_argument("--field", choices=["api_key", "path_prefix"], help="Print only this value")
     subparsers.add_parser("status", help="Show agent status")
     subparsers.add_parser("backfill-geo", help="Backfill geo data for existing events")
     subparsers.add_parser("update-geodb", help="Download/update GeoLite2 database")
@@ -367,6 +453,7 @@ def main():
     commands = {
         "run": cmd_run,
         "init": cmd_init,
+        "show-key": cmd_show_key,
         "status": cmd_status,
         "backfill-geo": cmd_backfill,
         "update-geodb": cmd_update_geodb,
