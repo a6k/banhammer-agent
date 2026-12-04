@@ -512,7 +512,10 @@ PYEOF
   # The first status snapshot proves that fail2ban-client works through sudo.
   local snap=0
   for _ in $(seq 1 90); do
-    if curl -fsS --max-time 3 -H "Authorization: Bearer ${KEY}" "http://127.0.0.1:${PORT}${PREFIX}/api/v1/status" 2>/dev/null \
+    # The key goes in through stdin (-K -): as -H it would show up in the process list
+    # of every local user for as long as curl runs.
+    if printf 'header = "Authorization: Bearer %s"\n' "$KEY" \
+         | curl -fsS --max-time 3 -K - "http://127.0.0.1:${PORT}${PREFIX}/api/v1/status" 2>/dev/null \
          | python3 -c 'import json,sys; sys.exit(0 if json.load(sys.stdin).get("jails") else 1)' 2>/dev/null; then snap=1; break; fi
     sleep 1
   done
