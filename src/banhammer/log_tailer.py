@@ -29,8 +29,9 @@ def parse_fail2ban_line(line: str) -> dict | None:
     except ValueError:
         return None
 
-    timestamp = datetime.strptime(timestamp_str, "%Y-%m-%d %H:%M:%S")
-    timestamp = timestamp.replace(tzinfo=timezone.utc)
+    # fail2ban writes the local time of the server, not UTC. astimezone() on a naive
+    # datetime assumes local time; the result is stored and sent as UTC.
+    timestamp = datetime.strptime(timestamp_str, "%Y-%m-%d %H:%M:%S").astimezone(timezone.utc)
     return {
         "type": action.lower(),
         "jail": jail,
@@ -110,14 +111,24 @@ class LogTailer:
                 return
 
         try:
-            with open(self.log_path, "r", encoding="utf-8", errors="replace") as f:
+            with open(self.log_path, "rb") as f:
                 f.seek(self._position)
-                for line in f:
-                    event = parse_fail2ban_line(line)
-                    if event is not None:
-                        yield event
-                self._position = f.tell()
-            # Update fingerprint so the next poll can detect future rotations
-            self._fingerprint = _read_fingerprint(self.log_path, self._position)
+                try:
+                    for raw in f:
+                        if not raw.endswith(b"\n"):
+                            # A line still being written. Taking it now would cut the IP
+                            # short (1.2.3.4 of 1.2.3.45) and lose the rest, so the
+                            # position stays before it and the next poll reads it whole.
+                            break
+                        event = parse_fail2ban_line(raw.decode("utf-8", errors="replace"))
+                        if event is not None:
+                            yield event
+                        # Only after the consumer has dealt with the event: if it fails
+                        # on it, the line is read again (duplicates are ignored).
+                        self._position += len(raw)
+                finally:
+                    # Keep the fingerprint in step with the position, also when the
+                    # consumer stops early, or the next poll would see a rotation.
+                    self._fingerprint = _read_fingerprint(self.log_path, self._position)
         except FileNotFoundError:
             return

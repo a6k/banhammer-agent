@@ -52,3 +52,28 @@ def test_lookup_returns_none_on_api_failure():
     with patch.object(geo, "_lookup_api", side_effect=Exception("timeout")):
         result = geo.lookup("8.8.8.8")
     assert result is None
+
+
+def test_failed_lookup_is_not_cached():
+    geo = GeoIPService(db_path=None, allow_http_fallback=True)
+    answer = {"lat": 1.0, "lon": 2.0, "country_code": "NL", "country_name": "Netherlands", "city": None}
+    with patch.object(geo, "_lookup_api", side_effect=[Exception("429"), answer]) as mock_api:
+        assert geo.lookup("8.8.8.8") is None
+        assert geo.lookup("8.8.8.8") == answer  # asked again, not served a cached None
+    assert mock_api.call_count == 2
+
+
+def test_definite_no_answer_is_cached():
+    geo = GeoIPService(db_path=None, allow_http_fallback=True)
+    with patch.object(geo, "_lookup_api", return_value=None) as mock_api:
+        geo.lookup("8.8.8.8")
+        geo.lookup("8.8.8.8")
+    assert mock_api.call_count == 1
+
+
+@pytest.mark.parametrize("ip", ["100.64.0.1", "224.0.0.1", "169.254.1.1", "::1", "fe80::1", "10.0.0.1"])
+def test_non_global_addresses_are_never_looked_up(ip):
+    geo = GeoIPService(db_path=None, allow_http_fallback=True)
+    with patch.object(geo, "_lookup_api") as mock_api:
+        assert geo.lookup(ip) is None
+    assert mock_api.call_count == 0

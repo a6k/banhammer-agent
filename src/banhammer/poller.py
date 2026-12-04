@@ -8,9 +8,9 @@ ALLOWED_LOG_DIRS = ("/var/log/",)
 
 MAX_LINE_LEN = 512
 
-JAIL_RE = re.compile(r"^[a-zA-Z0-9_-]+$")
+JAIL_RE = re.compile(r"[a-zA-Z0-9_-]+")
 
-JOURNAL_MATCH_RE = re.compile(r"^_[A-Z_]+=[A-Za-z0-9@._-]+$")
+JOURNAL_MATCH_RE = re.compile(r"_[A-Z_]+=[A-Za-z0-9@._-]+")
 
 
 def parse_status_output(output: str) -> list[str]:
@@ -19,7 +19,7 @@ def parse_status_output(output: str) -> list[str]:
             jail_str = line.split("Jail list:")[1].strip()
             if not jail_str:
                 return []
-            return [j.strip() for j in jail_str.split(",") if JAIL_RE.match(j.strip())]
+            return [j.strip() for j in jail_str.split(",") if JAIL_RE.fullmatch(j.strip())]
     return []
 
 
@@ -89,7 +89,10 @@ class Poller:
         output = self._run("status", jail)
         return parse_jail_status_output(output)
 
-    def poll(self) -> dict:
+    def poll(self, with_details: bool = True) -> dict:
+        """Status of every jail. With *with_details*, also log lines per banned IP
+        ("ip_details"): two fail2ban-client calls and a grep for each of up to 20 IPs per
+        jail. The agent discards them before storing, so it passes False."""
         jails = self.get_jail_list()
         MAX_JAILS = 50
         if len(jails) > MAX_JAILS:
@@ -102,7 +105,7 @@ class Poller:
             # Look up log context for each banned IP
             ip_details = {}
             total_lines = 0
-            for ip in status["banned_ips"][:MAX_LOOKUP_IPS]:
+            for ip in (status["banned_ips"][:MAX_LOOKUP_IPS] if with_details else []):
                 if total_lines >= MAX_DETAIL_LINES_TOTAL:
                     break
                 try:
@@ -166,7 +169,7 @@ class Poller:
                         match_parts.append(token)
 
             # CRIT-3: Validate journal match parts
-            validated_parts = [p for p in match_parts if JOURNAL_MATCH_RE.match(p)]
+            validated_parts = [p for p in match_parts if JOURNAL_MATCH_RE.fullmatch(p)]
 
             if validated_parts:
                 lines = self._grep_journal(validated_parts, ip, max_lines)

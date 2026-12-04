@@ -80,7 +80,7 @@ def download_geodb(license_key: str, db_path: str) -> bool:
 
             if expected_sha256 is not None:
                 actual = sha256.hexdigest()
-                if not hmac.compare_digest(actual, expected_sha256):
+                if not hmac.compare_digest(actual, expected_sha256.lower()):
                     raise ValueError("GeoLite2 SHA256 mismatch — download may be corrupt or tampered")
                 logger.info("GeoLite2 SHA256 verified")
 
@@ -115,7 +115,8 @@ def download_geodb(license_key: str, db_path: str) -> bool:
         return False
 
 
-def check_and_update(db_path: str, license_key: str | None, max_age_days: int = 30):
+def check_and_update(db_path: str, license_key: str | None, max_age_days: int = 30) -> bool:
+    """Download a new database when it is missing or too old. True if one was installed."""
     if not license_key:
         age = db_age_days(db_path)
         if age is not None and age > max_age_days:
@@ -124,11 +125,11 @@ def check_and_update(db_path: str, license_key: str | None, max_age_days: int = 
             )
         elif age is None:
             logger.info("No GeoLite2 DB at %s. Configure maxmind_license_key for auto-download.", db_path)
-        return
+        return False
 
     age = db_age_days(db_path)
     if age is not None and age <= max_age_days:
         logger.info("GeoLite2 DB is %.0f days old (max %d) — no update needed.", age, max_age_days)
-        return
+        return False
 
-    download_geodb(license_key, db_path)
+    return download_geodb(license_key, db_path)

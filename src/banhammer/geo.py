@@ -41,7 +41,9 @@ class GeoIPService:
         except ValueError:
             return None
 
-        if addr.is_private or addr.is_reserved or addr.is_loopback:
+        # Not is_private and friends: 100.64.0.0/10 (carrier NAT) and multicast are none of
+        # those, and would otherwise be sent to the HTTP fallback.
+        if not addr.is_global or addr.is_multicast:
             return None
 
         # Check cache
@@ -57,10 +59,12 @@ class GeoIPService:
 
         try:
             result = None
+            transient_failure = False
 
-            if self._reader:
+            reader = self._reader
+            if reader:
                 try:
-                    result = self._lookup_geoip2(ip)
+                    result = self._lookup_geoip2(ip, reader)
                 except Exception:
                     pass
 
@@ -68,7 +72,12 @@ class GeoIPService:
                 try:
                     result = self._lookup_api(ip)
                 except Exception:
-                    pass
+                    # Timeout, rate limit, network: not an answer about this IP. Caching
+                    # None would leave it without geo data until the next restart.
+                    transient_failure = True
+
+            if transient_failure:
+                return None
 
             # Store in cache — re-check cap after potential eviction by another thread
             with self._cache_lock:
@@ -82,8 +91,26 @@ class GeoIPService:
             with self._in_flight_lock:
                 self._in_flight.discard(ip)
 
-    def _lookup_geoip2(self, ip: str) -> dict | None:
-        resp = self._reader.city(ip)
+    def reload(self, db_path: str | None) -> None:
+        """Open the GeoLite2 database (again). After a download at startup the reader
+        created before it is missing or still on the old file."""
+        if not db_path:
+            return
+        try:
+            import geoip2.database
+            new_reader = geoip2.database.Reader(db_path)
+        except Exception as e:
+            logger.warning("GeoLite2 database not available: %s", e)
+            return
+        old, self._reader = self._reader, new_reader
+        with self._cache_lock:
+            self._cache.clear()
+        if old:
+            old.close()
+        logger.info("GeoLite2 database loaded: %s", db_path)
+
+    def _lookup_geoip2(self, ip: str, reader=None) -> dict | None:
+        resp = (reader or self._reader).city(ip)
         if resp.location.latitude is None:
             return None
         return {
